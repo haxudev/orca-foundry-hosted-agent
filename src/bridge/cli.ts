@@ -1,12 +1,15 @@
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import * as readline from 'node:readline'
-import { AzureCliTokenProvider, redactSecret } from '../core/auth.ts'
+import { type AuthStatus, AzureCliTokenProvider, redactSecret } from '../core/auth.ts'
 import {
   type CapabilityPolicyMode,
+  DEFAULT_TOKEN_RESOURCE,
   type FoundryConfig,
   type TransportPreference,
   resolveConfigFromEnv,
-  validateAgentName
+  validateAgentName,
+  validateTenantId
 } from '../core/config.ts'
 import { discoverAgents, type ResolvedTransport, selectTransport } from '../core/discovery.ts'
 import { invokeHttpAgent, makeAcpChunkNotification } from '../core/http-acp.ts'
@@ -22,10 +25,11 @@ import {
 } from '../core/ws-acp.ts'
 import { evaluateServerRequest, sanitizeInitializeParams } from './policy.ts'
 
-const BRIDGE_VERSION = '0.1.0'
+const BRIDGE_VERSION = '0.1.2'
 
 export interface BridgeCliArgs {
-  mode: 'serve' | 'version' | 'help' | 'check'
+  mode: 'serve' | 'version' | 'help' | 'check' | 'auth-login' | 'auth-status' | 'auth-logout'
+  force?: boolean
   endpoint?: string
   tenantId?: string
   agentName?: string
@@ -53,6 +57,17 @@ export function parseBridgeArgs(argv: string[]): BridgeCliArgs {
     }
     if (arg === '--check' || arg === 'check') {
       result.mode = 'check'
+    } else if (arg === 'login') {
+      result.mode = 'auth-login'
+    } else if (arg === 'auth') {
+      const sub = argv[++i]
+      if (sub === 'login' || sub === 'status' || sub === 'logout') {
+        result.mode = `auth-${sub}`
+      } else {
+        throw new Error(`Unknown auth subcommand "${sub ?? ''}" (expected login|status|logout). Run with --help for usage.`)
+      }
+    } else if (arg === '--force') {
+      result.force = true
     } else if (arg === '--endpoint') {
       result.endpoint = value(arg, i++)
     } else if (arg === '--tenant') {
@@ -83,6 +98,101 @@ export function parseBridgeArgs(argv: string[]): BridgeCliArgs {
   }
   return result
 }
+
+export interface AuthCommandDeps {
+  tenantId?: string
+  force?: boolean
+  createAuth: () => { inspect(): Promise<AuthStatus> }
+  azLogin: (args: string[]) => Promise<number>
+  out: (text: string) => void
+  err: (text: string) => void
+}
+
+/** Interactive `az login` with inherited stdio; args are passed as an argv array, never a shell string. */
+export function runInteractiveAzLogin(args: string[]): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child =
+      process.platform === 'win32'
+        ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'az', ...args], { stdio: 'inherit' })
+        : spawn('az', args, { stdio: 'inherit' })
+    child.once('error', reject)
+    child.once('close', (code) => resolve(code ?? 1))
+  })
+}
+
+function describeStatus(status: AuthStatus, tenantId?: string): string {
+  const lines = ['Authenticated via Azure CLI (Entra ID) for https://ai.azure.com.']
+  const tenant = status.tenantId ?? tenantId
+  if (tenant) lines.push(`  Tenant:  ${tenant}`)
+  if (status.expiresAt) lines.push(`  Expires: ${status.expiresAt} (in ${status.expiresInSec ?? 0}s)`)
+  lines.push('  Status:  ready')
+  return lines.join('\n')
+}
+
+function describeFailure(status: AuthStatus): string {
+  return redactSecret(
+    [`Not authenticated: ${status.error ?? 'token acquisition failed'}`, status.remediation].filter(Boolean).join('\n')
+  )
+}
+
+export async function runAuthCommand(
+  mode: 'auth-login' | 'auth-status' | 'auth-logout',
+  deps: AuthCommandDeps
+): Promise<number> {
+  if (mode === 'auth-logout') {
+    deps.out(
+      [
+        'Authentication is delegated to Azure CLI; this bridge stores no credentials of its own,',
+        'so nothing was signed out. To sign out of Azure CLI globally, run: az logout',
+        ''
+      ].join('\n')
+    )
+    return 0
+  }
+
+  const status = await deps.createAuth().inspect()
+  if (mode === 'auth-status') {
+    if (status.authenticated) {
+      deps.out(`${describeStatus(status, deps.tenantId)}\n`)
+      return 0
+    }
+    deps.err(`${describeFailure(status)}\n`)
+    return 1
+  }
+
+  if (status.authenticated && !deps.force) {
+    deps.out(
+      `${describeStatus(status, deps.tenantId)}\nAlready signed in. Use --force or run "az login${
+        deps.tenantId ? ` --tenant ${deps.tenantId}` : ''
+      }" to sign in again.\n`
+    )
+    return 0
+  }
+
+  const loginArgs = ['login']
+  if (deps.tenantId) loginArgs.push('--tenant', deps.tenantId)
+  let code: number
+  try {
+    code = await deps.azLogin(loginArgs)
+  } catch (e) {
+    deps.err(
+      `${redactSecret(`Could not start Azure CLI (${e instanceof Error ? e.message : String(e)}). Install Azure CLI (az) and retry.`)}\n`
+    )
+    return 1
+  }
+  if (code !== 0) {
+    deps.err(`az login failed (exit code ${code}).\n`)
+    return code
+  }
+  const after = await deps.createAuth().inspect()
+  if (!after.authenticated) {
+    deps.err(`${describeFailure(after)}\n`)
+    return 1
+  }
+  deps.out(`${describeStatus(after, deps.tenantId)}\n`)
+  return 0
+}
+
 function logErr(message: string): void {
   process.stderr.write(`[foundry-acp-bridge] ${redactSecret(message)}\n`)
 }
@@ -476,6 +586,10 @@ async function runCli(): Promise<void> {
         '',
         'Usage:',
         '  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local]',
+        '  node dist/acp-bridge.mjs [flags] auth login [--force]   Sign in via Azure CLI (skipped if already signed in)',
+        '  node dist/acp-bridge.mjs [flags] auth status            Show Entra ID sign-in status (exit 1 if signed out)',
+        '  node dist/acp-bridge.mjs [flags] auth logout            Explain how to sign out (use "az logout")',
+        '  (`login` is an alias of `auth login`; flags may appear before or after the subcommand.)',
         '',
         'Environment variables:',
         '  FOUNDRY_PROJECT_ENDPOINT   Microsoft Foundry project endpoint URL',
@@ -486,6 +600,19 @@ async function runCli(): Promise<void> {
         ''
       ].join('\n')
     )
+    return
+  }
+
+  if (args.mode === 'auth-login' || args.mode === 'auth-status' || args.mode === 'auth-logout') {
+    const tenantId = validateTenantId(args.tenantId ?? process.env.FOUNDRY_TENANT_ID)
+    process.exitCode = await runAuthCommand(args.mode, {
+      tenantId,
+      force: args.force,
+      createAuth: () => new AzureCliTokenProvider({ resource: DEFAULT_TOKEN_RESOURCE, tenantId }),
+      azLogin: runInteractiveAzLogin,
+      out: (t) => process.stdout.write(t),
+      err: (t) => process.stderr.write(t)
+    })
     return
   }
 

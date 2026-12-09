@@ -1289,7 +1289,7 @@ async function runAcpWsPrompt(params) {
       clientInfo: {
         name: "foundry-hosted-agents",
         title: "Foundry Hosted Agents (Orca Plugin)",
-        version: "0.1.0"
+        version: "0.1.2"
       }
     });
     let modelId;
@@ -1339,7 +1339,7 @@ async function runAcpWsPrompt(params) {
 
 // src/mcp/server.ts
 var SERVER_NAME = "foundry-hosted-agents";
-var SERVER_VERSION = "0.1.0";
+var SERVER_VERSION = "0.1.2";
 var MCP_PROTOCOL_VERSION = "2024-11-05";
 var TOOL_DEFINITIONS = [
   {

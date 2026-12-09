@@ -129,6 +129,7 @@ Supported flags (unknown flags and invalid values are rejected with a non-zero e
 - `--policy <remote-only|scoped-local>`
 - `--session-id <id>` (Foundry `agent_session_id` for the first ACP session)
 - `--check` (auth + agent discovery probe, prints JSON), `--version`, `--help`
+- `auth login [--force]` (alias `login`), `auth status`, `auth logout` — Entra ID sign-in delegated to Azure CLI for `https://ai.azure.com`; flags may come before or after the subcommand. `login` skips `az login` when already signed in unless `--force`; `logout` only explains `az logout`; tokens are never printed.
 - `--profile <value>` / `--acp` are accepted and ignored for ACP host-probe compatibility.
 
 Behavior guarantees:

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "foundry-hosted-agents",
   "name": "Foundry Hosted Agents (Unofficial)",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Unofficial community plugin (not affiliated with Microsoft): connect Orca to Microsoft Foundry Hosted Agents with Entra ID auth, dynamic discovery, and an opt-in native ACP bridge.",
   "author": {
     "name": "haxudev",
