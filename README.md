@@ -4,6 +4,15 @@
 
 ![Foundry Hosted Agents cover](assets/cover.png)
 
+## Screenshots
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/panel-dark.png">
+  <img alt="Foundry Hosted Agents sidebar panel: agent discovery, Native ACP setup and auth diagnostics (sample Contoso data)" src="assets/screenshots/panel-light.png">
+</picture>
+
+*Rendered from the plugin's real panel component tree with synthetic Contoso data; regenerate with `node scripts/render-screenshots.mjs` (needs the `orca` CLI and Edge/Chrome).*
+
 A lowest-intrusion, open-source **Orca Plugin (Manifest v2)** that connects [Orca](https://www.onorca.dev) to **Microsoft Foundry Hosted Agents** over:
 
 - **Native ACP (`invocations_ws`)** — bidirectional JSON-RPC 2.0 over WebSocket with zero third-party runtime dependencies

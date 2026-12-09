@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "foundry-hosted-agents",
   "name": "Foundry Hosted Agents (Unofficial)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Unofficial community plugin (not affiliated with Microsoft): connect Orca to Microsoft Foundry Hosted Agents with Entra ID auth, dynamic discovery, and an opt-in native ACP bridge.",
   "author": {
     "name": "haxudev",
@@ -15,6 +15,20 @@
     "path": "assets/cover.png",
     "alt": "Foundry Hosted Agents (Unofficial) community plugin for Orca"
   },
+  "screenshots": [
+    {
+      "path": "assets/screenshots/panel-dark.png",
+      "alt": "Foundry Hosted Agents sidebar panel in the dark theme showing agent discovery, Native ACP setup and auth diagnostics with sample Contoso data",
+      "caption": "Agent discovery, Native ACP setup and auth diagnostics (dark, sample data)",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshots/panel-light.png",
+      "alt": "Foundry Hosted Agents sidebar panel in the light theme showing agent discovery, Native ACP setup and auth diagnostics with sample Contoso data",
+      "caption": "Agent discovery, Native ACP setup and auth diagnostics (light, sample data)",
+      "theme": "light"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.248"
   },
