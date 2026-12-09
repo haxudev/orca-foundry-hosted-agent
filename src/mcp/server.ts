@@ -13,7 +13,7 @@ import { MemorySessionStorage, SessionManager } from '../core/sessions.ts'
 import { runAcpWsPrompt } from '../core/ws-acp.ts'
 
 const SERVER_NAME = 'foundry-hosted-agents'
-const SERVER_VERSION = '0.1.2'
+const SERVER_VERSION = '0.1.3'
 const MCP_PROTOCOL_VERSION = '2024-11-05'
 
 interface McpRequest {

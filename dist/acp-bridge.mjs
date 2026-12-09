@@ -125,6 +125,13 @@ function toWebSocketUrl(endpoint, agentName, apiVersion = DEFAULT_API_VERSION, a
   }
   return `${wsBase}/agents/${encodeURIComponent(safeAgent)}/endpoint/protocols/invocations_ws?${params.toString()}`;
 }
+function toSessionFilesUrl(endpoint, agentName, agentSessionId, kind, remotePath, apiVersion = DEFAULT_API_VERSION) {
+  const base = normalizeEndpoint(endpoint);
+  const safeAgent = validateAgentName(agentName);
+  const params = new URLSearchParams({ "api-version": apiVersion, path: remotePath });
+  const suffix = kind === "content" ? "files/content" : "files";
+  return `${base}/agents/${encodeURIComponent(safeAgent)}/endpoint/sessions/${encodeURIComponent(agentSessionId)}/${suffix}?${params.toString()}`;
+}
 function toHttpProtocolUrl(endpoint, agentName, protocol, apiVersion = DEFAULT_API_VERSION, agentSessionId) {
   const base = normalizeEndpoint(endpoint);
   const safeAgent = validateAgentName(agentName);
@@ -404,6 +411,244 @@ async function discoverAgents(config, auth, options = {}) {
   return parsed;
 }
 
+// src/core/artifacts.ts
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+var MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
+var MAX_ARTIFACTS_PER_TURN = 25;
+var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+var WORKSPACE_ABS_RE = /^\/(?:[^/]+\/)*?workspaces\/([^/]+)\/(.+)$/;
+var WORKSPACE_HINT_RE = /\/workspaces\/([A-Za-z0-9._-]+)\//g;
+var HOME_ABS_RE = /^\/home\/[^/]+\/(.+)$/;
+var FILE_EXT_RE = /\.[A-Za-z0-9]{1,10}$/;
+var MARKDOWN_LINK_RE = /\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
+var BARE_ABS_RE = /(?:^|[\s(])(\/(?:home|workspaces)\/[^\s`"'<>()]+\.[A-Za-z0-9]{1,10})/g;
+function looksLikePath(raw) {
+  if (!raw || raw.length > 512 || /[\r\n\t*?<>|"]/.test(raw)) return false;
+  return FILE_EXT_RE.test(raw.split(/[?#]/)[0] ?? raw);
+}
+function extractArtifactRefs(text) {
+  const found = /* @__PURE__ */ new Set();
+  const add = (raw) => {
+    let ref = raw.trim();
+    ref = ref.replace(/[?#].*$/, "");
+    try {
+      ref = decodeURIComponent(ref);
+    } catch {
+    }
+    if (looksLikePath(ref)) found.add(ref);
+  };
+  for (const m of text.matchAll(MARKDOWN_LINK_RE)) if (m[1]) add(m[1]);
+  for (const m of text.matchAll(BARE_ABS_RE)) if (m[1]) add(m[1]);
+  return [...found];
+}
+function extractWorkspaceHints(text) {
+  const dirs = /* @__PURE__ */ new Set();
+  for (const m of text.matchAll(WORKSPACE_HINT_RE)) if (m[1]) dirs.add(m[1]);
+  return [...dirs];
+}
+function cleanRelative(raw) {
+  const segments = raw.replace(/\\/g, "/").split("/");
+  const out = [];
+  for (const seg of segments) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === ".." || seg.includes("\0") || seg.includes(":")) return null;
+    out.push(seg);
+  }
+  return out.length > 0 ? out.join("/") : null;
+}
+function mapArtifactRef(rawRef, workspaceDirs) {
+  let ref = rawRef.trim().replace(/\\/g, "/");
+  if (!ref || ref.includes("\0")) return null;
+  if (ref.startsWith("//") || ref.startsWith("~")) return null;
+  if (ref.startsWith("/")) {
+    const ws = WORKSPACE_ABS_RE.exec(ref);
+    if (ws?.[1] && ws[2]) {
+      const rel2 = cleanRelative(ws[2]);
+      if (!rel2) return null;
+      return { localRel: rel2, remoteCandidates: [`workspaces/${ws[1]}/${rel2}`] };
+    }
+    const home = HOME_ABS_RE.exec(ref);
+    if (home?.[1]) {
+      const rel2 = cleanRelative(home[1]);
+      if (!rel2) return null;
+      return { localRel: path.posix.basename(rel2), remoteCandidates: [rel2] };
+    }
+    return null;
+  }
+  if (SCHEME_RE.test(ref)) return null;
+  if (ref.startsWith("./")) ref = ref.slice(2);
+  const rel = cleanRelative(ref);
+  if (!rel || !FILE_EXT_RE.test(rel)) return null;
+  const candidates = workspaceDirs.map((d) => `workspaces/${d}/${rel}`);
+  candidates.push(rel);
+  return { localRel: rel, remoteCandidates: candidates };
+}
+function isInside(root, target) {
+  const rel = path.relative(root, target);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+function nearestExistingRealpath(p) {
+  let cur = p;
+  for (; ; ) {
+    try {
+      return fs.realpathSync(cur);
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return cur;
+      cur = parent;
+    }
+  }
+}
+function resolveLocalTarget(cwd, localRel) {
+  if (!path.isAbsolute(cwd) || path.parse(cwd).root === path.resolve(cwd)) return null;
+  let rootReal;
+  try {
+    rootReal = fs.realpathSync(cwd);
+  } catch {
+    return null;
+  }
+  const target = path.resolve(rootReal, ...localRel.split("/"));
+  if (!isInside(rootReal, target)) return null;
+  if (!isInside(rootReal, path.join(nearestExistingRealpath(path.dirname(target)), path.basename(target)))) {
+    return null;
+  }
+  try {
+    if (fs.lstatSync(target).isSymbolicLink()) return null;
+  } catch {
+  }
+  return target;
+}
+async function authedFetch(opts, url, token) {
+  const doFetch = opts.fetchImpl ?? fetch;
+  return doFetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: opts.signal ?? AbortSignal.timeout(Math.max(opts.config.requestTimeoutMs, 3e4))
+  });
+}
+async function discoverWorkspaceDirs(opts, token) {
+  const base = path.basename(opts.cwd.replace(/[\\/]+$/, ""));
+  if (!base) return [];
+  const prefix = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9a-f]{6,}$`);
+  const url = toSessionFilesUrl(
+    opts.config.endpoint,
+    opts.agentName,
+    opts.foundrySessionId,
+    "list",
+    "workspaces",
+    opts.config.apiVersion
+  );
+  try {
+    const res = await authedFetch(opts, url, token);
+    if (!res.ok) return [];
+    const body = await res.json();
+    return (body.entries ?? []).filter((e) => e.is_directory && e.name && prefix.test(e.name)).map((e) => e.name);
+  } catch {
+    return [];
+  }
+}
+async function downloadRemoteFile(opts, token, remotePath) {
+  const url = toSessionFilesUrl(
+    opts.config.endpoint,
+    opts.agentName,
+    opts.foundrySessionId,
+    "content",
+    remotePath,
+    opts.config.apiVersion
+  );
+  const res = await authedFetch(opts, url, token);
+  if (res.status === 404 || res.status === 400) {
+    await res.body?.cancel().catch(() => void 0);
+    return null;
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => void 0);
+    throw new Error(`HTTP ${res.status} downloading "${remotePath}"`);
+  }
+  const declared = Number(res.headers.get("content-length") ?? "0");
+  if (declared > MAX_ARTIFACT_BYTES) {
+    await res.body?.cancel().catch(() => void 0);
+    throw new Error(`"${remotePath}" is ${declared} bytes, above the ${MAX_ARTIFACT_BYTES} byte limit`);
+  }
+  const data = Buffer.from(await res.arrayBuffer());
+  if (data.length > MAX_ARTIFACT_BYTES) throw new Error(`"${remotePath}" exceeds the ${MAX_ARTIFACT_BYTES} byte limit`);
+  return data;
+}
+function writeAtomic(target, data) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.${randomBytes(4).toString("hex")}.part`;
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+async function syncReferencedArtifacts(opts) {
+  const result = { synced: [], skipped: [] };
+  const refs = extractArtifactRefs(opts.text);
+  if (refs.length === 0) return result;
+  const hintDirs = extractWorkspaceHints(`${opts.text}
+${opts.hintText ?? ""}`);
+  let token;
+  try {
+    token = (await opts.auth.getToken({ signal: opts.signal })).token;
+  } catch (err) {
+    opts.log?.(`Artifact sync skipped: ${redactSecret(err instanceof Error ? err.message : String(err))}`);
+    return result;
+  }
+  let workspaceDirs = hintDirs;
+  let discovered = false;
+  const seenLocal = /* @__PURE__ */ new Set();
+  for (const raw of refs.slice(0, MAX_ARTIFACTS_PER_TURN)) {
+    const needsDirs = !raw.startsWith("/");
+    if (needsDirs && workspaceDirs.length === 0 && !discovered) {
+      discovered = true;
+      workspaceDirs = await discoverWorkspaceDirs(opts, token);
+    }
+    const mapped = mapArtifactRef(raw, workspaceDirs);
+    if (!mapped) {
+      result.skipped.push({ ref: raw, reason: "not a sandbox file path" });
+      continue;
+    }
+    const target = resolveLocalTarget(opts.cwd, mapped.localRel);
+    if (!target) {
+      result.skipped.push({ ref: raw, reason: "resolves outside the local workspace" });
+      continue;
+    }
+    if (seenLocal.has(target)) continue;
+    seenLocal.add(target);
+    try {
+      let data = null;
+      let usedRemote = "";
+      for (const candidate of mapped.remoteCandidates) {
+        data = await downloadRemoteFile(opts, token, candidate);
+        if (data) {
+          usedRemote = candidate;
+          break;
+        }
+      }
+      if (!data) {
+        result.skipped.push({ ref: raw, reason: "not found in remote session" });
+        continue;
+      }
+      writeAtomic(target, data);
+      result.synced.push({ localPath: target, remotePath: usedRemote, bytes: data.length });
+    } catch (err) {
+      result.skipped.push({ ref: raw, reason: redactSecret(err instanceof Error ? err.message : String(err)) });
+    }
+  }
+  if (result.synced.length > 0) {
+    opts.log?.(`Synced ${result.synced.length} remote artifact(s): ${result.synced.map((s) => s.localPath).join(", ")}`);
+  }
+  for (const s of result.skipped) {
+    if (s.reason !== "not a sandbox file path") opts.log?.(`Artifact "${s.ref}" not synced: ${s.reason}`);
+  }
+  return result;
+}
+
 // src/core/http-acp.ts
 function extractTextFromJsonPayload(payload) {
   if (typeof payload === "string") return payload;
@@ -606,7 +851,7 @@ async function consumeSseStream(body, protocol, foundrySessionId, onChunk) {
 }
 
 // src/core/rfc6455-client.ts
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes as randomBytes2 } from "node:crypto";
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
@@ -689,7 +934,7 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
       return;
     }
     const isSecure = parsed.protocol === "wss:" || parsed.protocol === "https:";
-    const key = randomBytes(16).toString("base64");
+    const key = randomBytes2(16).toString("base64");
     const expectedAccept = createHash("sha1").update(key + WS_MAGIC_GUID).digest("base64");
     const headers = {
       ...options.headers ?? {},
@@ -766,7 +1011,7 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
   writeFrame(opcode, payload) {
     if (!this.socket) return;
     const len = payload.length;
-    const mask = randomBytes(4);
+    const mask = randomBytes2(4);
     let headerLen = 2 + 4;
     if (len >= 126 && len <= 65535) {
       headerLen += 2;
@@ -1147,6 +1392,18 @@ var FoundryWsAcpClient = class {
     this.pending.clear();
   }
 };
+function extractUpdateText(notification) {
+  if (notification.method !== "session/update") return null;
+  const update = notification.params?.update;
+  if (!update) return null;
+  if (update.sessionUpdate === "agent_message_chunk") {
+    const content = update.content;
+    if (content?.type === "text" && typeof content.text === "string") {
+      return content.text;
+    }
+  }
+  return null;
+}
 
 // src/bridge/policy.ts
 var LOCAL_FS_PREFIX = "fs/";
@@ -1182,7 +1439,7 @@ function evaluateServerRequest(request, policy) {
 }
 
 // src/bridge/cli.ts
-var BRIDGE_VERSION = "0.1.2";
+var BRIDGE_VERSION = "0.1.3";
 function parseBridgeArgs(argv) {
   const result = { mode: "serve" };
   const value = (flag, i) => {
@@ -1233,6 +1490,10 @@ function parseBridgeArgs(argv) {
       result.policy = p;
     } else if (arg === "--session-id") {
       result.sessionId = value(arg, i++);
+    } else if (arg === "--artifact-sync") {
+      const v = value(arg, i++);
+      if (v !== "on" && v !== "off") throw new Error(`Invalid --artifact-sync "${v}" (expected on|off).`);
+      result.artifactSync = v === "on";
     } else if (arg === "--profile") {
       value(arg, i++);
     } else if (arg === "--acp" || arg === "acp") {
@@ -1341,6 +1602,10 @@ var FoundryAcpStdioBridge = class {
   lastInitializeParams;
   inflight = 0;
   closing = false;
+  artifactSync;
+  fetchImpl;
+  sessionCwds = /* @__PURE__ */ new Map();
+  turns = /* @__PURE__ */ new Map();
   constructor(options) {
     this.config = options.config;
     this.agentName = validateAgentName(options.agentName);
@@ -1352,6 +1617,54 @@ var FoundryAcpStdioBridge = class {
     this.foundrySessionId = options.foundrySessionId || randomUUID();
     this.emit = options.emit ?? writeStdout;
     this.log = options.log ?? logErr;
+    this.artifactSync = options.artifactSync ?? true;
+    this.fetchImpl = options.fetchImpl;
+  }
+  observeUpdate(notif) {
+    if (!this.artifactSync || notif.method !== "session/update") return;
+    const sessionId = typeof notif.params?.sessionId === "string" ? notif.params.sessionId : void 0;
+    const update = notif.params?.update;
+    if (!sessionId || !update) return;
+    const turn = this.turns.get(sessionId);
+    if (!turn) return;
+    const text = extractUpdateText(notif);
+    if (text) {
+      turn.text += text;
+    } else if (typeof update.sessionUpdate === "string" && update.sessionUpdate.startsWith("tool_call")) {
+      for (const hint of extractWorkspaceHints(JSON.stringify(update))) turn.hints.add(hint);
+    }
+  }
+  trackSessionCwd(method, params, result) {
+    if (method !== "session/new" && method !== "session/load") return;
+    const cwd = typeof params?.cwd === "string" ? params.cwd : void 0;
+    const resultId = result?.sessionId;
+    const sessionId = typeof resultId === "string" ? resultId : typeof params?.sessionId === "string" ? params.sessionId : void 0;
+    if (cwd && sessionId) this.sessionCwds.set(sessionId, cwd);
+  }
+  beginTurn(sessionId) {
+    if (this.artifactSync) this.turns.set(sessionId, { text: "", hints: /* @__PURE__ */ new Set() });
+  }
+  /** Fetches files the agent linked in this turn's answer into the session cwd; never fails the turn. */
+  async finishTurn(sessionId, foundrySessionId) {
+    const turn = this.turns.get(sessionId);
+    this.turns.delete(sessionId);
+    const cwd = this.sessionCwds.get(sessionId);
+    if (!turn || !cwd || !turn.text) return;
+    try {
+      await syncReferencedArtifacts({
+        config: this.config,
+        agentName: this.agentName,
+        auth: this.auth,
+        foundrySessionId,
+        cwd,
+        text: turn.text,
+        hintText: [...turn.hints].map((h) => `/workspaces/${h}/`).join(" "),
+        fetchImpl: this.fetchImpl,
+        log: this.log
+      });
+    } catch (err) {
+      this.log(`Artifact sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   transportPromise = null;
   resolveTransport() {
@@ -1453,7 +1766,10 @@ var FoundryAcpStdioBridge = class {
       agentName: this.agentName,
       auth: this.auth,
       foundrySessionId: this.foundrySessionId,
-      onNotification: (notif) => this.emit(notif),
+      onNotification: (notif) => {
+        this.observeUpdate(notif);
+        this.emit(notif);
+      },
       onServerRequest: (req) => this.handleRemoteServerRequest(req),
       onClose: (code, reason) => this.log(`Upstream WS closed (code=${code}, reason=${reason || "none"}).`),
       onLog: (m) => this.log(m)
@@ -1492,6 +1808,8 @@ var FoundryAcpStdioBridge = class {
         this.lastInitializeParams = void 0;
       }
       const client = await this.ensureWsConnected();
+      const promptSessionId = msg.method === "session/prompt" && typeof params?.sessionId === "string" ? params.sessionId : void 0;
+      if (promptSessionId) this.beginTurn(promptSessionId);
       this.inflight++;
       let result;
       try {
@@ -1499,6 +1817,8 @@ var FoundryAcpStdioBridge = class {
       } finally {
         this.inflight--;
       }
+      this.trackSessionCwd(msg.method, params, result);
+      if (promptSessionId) await this.finishTurn(promptSessionId, this.foundrySessionId);
       if (wasInitialInit) {
         this.lastInitializeParams = params;
       }
@@ -1508,6 +1828,8 @@ var FoundryAcpStdioBridge = class {
         result
       });
     } catch (err) {
+      const failedSession = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : void 0;
+      if (failedSession) this.turns.delete(failedSession);
       const code = typeof err === "object" && err !== null && "code" in err && typeof err.code === "number" ? err.code : -32e3;
       this.emit({
         jsonrpc: "2.0",
@@ -1555,6 +1877,7 @@ var FoundryAcpStdioBridge = class {
       if (msg.method === "session/new") {
         const sessionId = randomUUID();
         this.httpSessions.set(sessionId, this.newHttpSession());
+        this.trackSessionCwd("session/new", msg.params, { sessionId });
         this.emit({
           jsonrpc: "2.0",
           id: msg.id,
@@ -1567,6 +1890,7 @@ var FoundryAcpStdioBridge = class {
         if (!this.httpSessions.has(sessionId)) {
           this.httpSessions.set(sessionId, this.newHttpSession());
         }
+        this.trackSessionCwd("session/load", msg.params, { sessionId });
         this.emit({
           jsonrpc: "2.0",
           id: msg.id,
@@ -1591,6 +1915,7 @@ var FoundryAcpStdioBridge = class {
         ).filter(Boolean).join("\n");
         const abort = new AbortController();
         entry.abort = abort;
+        this.beginTurn(sessionId);
         try {
           await invokeHttpAgent({
             config: this.config,
@@ -1601,10 +1926,13 @@ var FoundryAcpStdioBridge = class {
             foundrySessionId: entry.foundrySessionId,
             signal: abort.signal,
             onChunk: (chunk) => {
-              this.emit(makeAcpChunkNotification(sessionId, chunk));
+              const notif = makeAcpChunkNotification(sessionId, chunk);
+              this.observeUpdate(notif);
+              this.emit(notif);
             }
           });
         } catch (err) {
+          this.turns.delete(sessionId);
           if (abort.signal.aborted && !this.closing) {
             this.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
             return;
@@ -1613,6 +1941,7 @@ var FoundryAcpStdioBridge = class {
         } finally {
           if (entry.abort === abort) entry.abort = void 0;
         }
+        await this.finishTurn(sessionId, entry.foundrySessionId);
         this.emit({
           jsonrpc: "2.0",
           id: msg.id,
@@ -1654,7 +1983,7 @@ async function runCli() {
         "Standalone NDJSON stdio ACP bridge for Microsoft Foundry Hosted Agents.",
         "",
         "Usage:",
-        "  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local]",
+        "  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local] [--artifact-sync on|off]",
         "  node dist/acp-bridge.mjs [flags] auth login [--force]   Sign in via Azure CLI (skipped if already signed in)",
         "  node dist/acp-bridge.mjs [flags] auth status            Show Entra ID sign-in status (exit 1 if signed out)",
         '  node dist/acp-bridge.mjs [flags] auth logout            Explain how to sign out (use "az logout")',
@@ -1666,6 +1995,7 @@ async function runCli() {
         "  FOUNDRY_TENANT_ID          Optional Entra ID tenant ID/domain (cross-tenant)",
         "  FOUNDRY_TRANSPORT          auto | acp-ws | http-invocations | http-responses",
         "  FOUNDRY_CAPABILITY_POLICY  remote-only (default) | scoped-local",
+        "  FOUNDRY_ARTIFACT_SYNC      on (default) | off; download files the agent links in its answer into the session cwd",
         ""
       ].join("\n")
     );
@@ -1722,7 +2052,8 @@ async function runCli() {
     config,
     agentName: config.defaultAgent,
     auth,
-    foundrySessionId: args.sessionId
+    foundrySessionId: args.sessionId,
+    artifactSync: args.artifactSync ?? !/^(off|0|false|no)$/i.test(process.env.FOUNDRY_ARTIFACT_SYNC ?? "")
   });
   const rl = readline.createInterface({
     input: process.stdin,

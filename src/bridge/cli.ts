@@ -12,6 +12,7 @@ import {
   validateTenantId
 } from '../core/config.ts'
 import { discoverAgents, type ResolvedTransport, selectTransport } from '../core/discovery.ts'
+import { extractWorkspaceHints, syncReferencedArtifacts } from '../core/artifacts.ts'
 import { invokeHttpAgent, makeAcpChunkNotification } from '../core/http-acp.ts'
 import {
   FoundryWsAcpClient,
@@ -19,13 +20,14 @@ import {
   type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcResponse,
+  extractUpdateText,
   isJsonRpcNotification,
   isJsonRpcRequest,
   isJsonRpcResponse
 } from '../core/ws-acp.ts'
 import { evaluateServerRequest, sanitizeInitializeParams } from './policy.ts'
 
-const BRIDGE_VERSION = '0.1.2'
+const BRIDGE_VERSION = '0.1.3'
 
 export interface BridgeCliArgs {
   mode: 'serve' | 'version' | 'help' | 'check' | 'auth-login' | 'auth-status' | 'auth-logout'
@@ -36,6 +38,7 @@ export interface BridgeCliArgs {
   transport?: TransportPreference
   policy?: CapabilityPolicyMode
   sessionId?: string
+  artifactSync?: boolean
 }
 
 export function parseBridgeArgs(argv: string[]): BridgeCliArgs {
@@ -88,6 +91,10 @@ export function parseBridgeArgs(argv: string[]): BridgeCliArgs {
       result.policy = p
     } else if (arg === '--session-id') {
       result.sessionId = value(arg, i++)
+    } else if (arg === '--artifact-sync') {
+      const v = value(arg, i++)
+      if (v !== 'on' && v !== 'off') throw new Error(`Invalid --artifact-sync "${v}" (expected on|off).`)
+      result.artifactSync = v === 'on'
     } else if (arg === '--profile') {
       value(arg, i++) // ACP host probe flag, e.g. `--profile acp`; accepted and ignored.
     } else if (arg === '--acp' || arg === 'acp') {
@@ -215,6 +222,10 @@ export class FoundryAcpStdioBridge {
   private lastInitializeParams: Record<string, unknown> | undefined
   private inflight = 0
   private closing = false
+  private readonly artifactSync: boolean
+  private readonly fetchImpl: typeof fetch | undefined
+  private sessionCwds = new Map<string, string>()
+  private turns = new Map<string, { text: string; hints: Set<string> }>()
 
   constructor(options: {
     config: FoundryConfig
@@ -223,6 +234,9 @@ export class FoundryAcpStdioBridge {
     foundrySessionId?: string
     emit?: (msg: JsonRpcMessage) => void
     log?: (msg: string) => void
+    /** Materialize files the remote agent links in its answer under the session cwd (default true). */
+    artifactSync?: boolean
+    fetchImpl?: typeof fetch
   }) {
     this.config = options.config
     this.agentName = validateAgentName(options.agentName)
@@ -236,6 +250,58 @@ export class FoundryAcpStdioBridge {
     this.foundrySessionId = options.foundrySessionId || randomUUID()
     this.emit = options.emit ?? writeStdout
     this.log = options.log ?? logErr
+    this.artifactSync = options.artifactSync ?? true
+    this.fetchImpl = options.fetchImpl
+  }
+
+  private observeUpdate(notif: JsonRpcNotification): void {
+    if (!this.artifactSync || notif.method !== 'session/update') return
+    const sessionId = typeof notif.params?.sessionId === 'string' ? notif.params.sessionId : undefined
+    const update = notif.params?.update as Record<string, unknown> | undefined
+    if (!sessionId || !update) return
+    const turn = this.turns.get(sessionId)
+    if (!turn) return
+    const text = extractUpdateText(notif)
+    if (text) {
+      turn.text += text
+    } else if (typeof update.sessionUpdate === 'string' && update.sessionUpdate.startsWith('tool_call')) {
+      for (const hint of extractWorkspaceHints(JSON.stringify(update))) turn.hints.add(hint)
+    }
+  }
+
+  private trackSessionCwd(method: string, params: Record<string, unknown> | undefined, result: unknown): void {
+    if (method !== 'session/new' && method !== 'session/load') return
+    const cwd = typeof params?.cwd === 'string' ? params.cwd : undefined
+    const resultId = (result as { sessionId?: unknown } | null | undefined)?.sessionId
+    const sessionId = typeof resultId === 'string' ? resultId : typeof params?.sessionId === 'string' ? params.sessionId : undefined
+    if (cwd && sessionId) this.sessionCwds.set(sessionId, cwd)
+  }
+
+  private beginTurn(sessionId: string): void {
+    if (this.artifactSync) this.turns.set(sessionId, { text: '', hints: new Set() })
+  }
+
+  /** Fetches files the agent linked in this turn's answer into the session cwd; never fails the turn. */
+  private async finishTurn(sessionId: string, foundrySessionId: string): Promise<void> {
+    const turn = this.turns.get(sessionId)
+    this.turns.delete(sessionId)
+    const cwd = this.sessionCwds.get(sessionId)
+    if (!turn || !cwd || !turn.text) return
+    try {
+      await syncReferencedArtifacts({
+        config: this.config,
+        agentName: this.agentName,
+        auth: this.auth,
+        foundrySessionId,
+        cwd,
+        text: turn.text,
+        hintText: [...turn.hints].map((h) => `/workspaces/${h}/`).join(' '),
+        fetchImpl: this.fetchImpl,
+        log: this.log
+      })
+    } catch (err) {
+      this.log(`Artifact sync failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   private transportPromise: Promise<Exclude<ResolvedTransport, 'unsupported'>> | null = null
@@ -348,7 +414,10 @@ export class FoundryAcpStdioBridge {
       agentName: this.agentName,
       auth: this.auth,
       foundrySessionId: this.foundrySessionId,
-      onNotification: (notif: JsonRpcNotification) => this.emit(notif),
+      onNotification: (notif: JsonRpcNotification) => {
+        this.observeUpdate(notif)
+        this.emit(notif)
+      },
       onServerRequest: (req: JsonRpcRequest) => this.handleRemoteServerRequest(req),
       onClose: (code, reason) => this.log(`Upstream WS closed (code=${code}, reason=${reason || 'none'}).`),
       onLog: (m) => this.log(m)
@@ -395,6 +464,9 @@ export class FoundryAcpStdioBridge {
       }
 
       const client = await this.ensureWsConnected()
+      const promptSessionId =
+        msg.method === 'session/prompt' && typeof params?.sessionId === 'string' ? params.sessionId : undefined
+      if (promptSessionId) this.beginTurn(promptSessionId)
       this.inflight++
       let result: unknown
       try {
@@ -402,6 +474,8 @@ export class FoundryAcpStdioBridge {
       } finally {
         this.inflight--
       }
+      this.trackSessionCwd(msg.method, params, result)
+      if (promptSessionId) await this.finishTurn(promptSessionId, this.foundrySessionId)
       if (wasInitialInit) {
         this.lastInitializeParams = params
       }
@@ -411,6 +485,8 @@ export class FoundryAcpStdioBridge {
         result
       })
     } catch (err) {
+      const failedSession = typeof msg.params?.sessionId === 'string' ? msg.params.sessionId : undefined
+      if (failedSession) this.turns.delete(failedSession)
       const code =
         typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'number'
           ? (err as { code: number }).code
@@ -469,6 +545,7 @@ export class FoundryAcpStdioBridge {
       if (msg.method === 'session/new') {
         const sessionId = randomUUID()
         this.httpSessions.set(sessionId, this.newHttpSession())
+        this.trackSessionCwd('session/new', msg.params, { sessionId })
         this.emit({
           jsonrpc: '2.0',
           id: msg.id,
@@ -485,6 +562,7 @@ export class FoundryAcpStdioBridge {
         if (!this.httpSessions.has(sessionId)) {
           this.httpSessions.set(sessionId, this.newHttpSession())
         }
+        this.trackSessionCwd('session/load', msg.params, { sessionId })
         this.emit({
           jsonrpc: '2.0',
           id: msg.id,
@@ -517,6 +595,7 @@ export class FoundryAcpStdioBridge {
 
         const abort = new AbortController()
         entry.abort = abort
+        this.beginTurn(sessionId)
 
         try {
           await invokeHttpAgent({
@@ -528,10 +607,13 @@ export class FoundryAcpStdioBridge {
             foundrySessionId: entry.foundrySessionId,
             signal: abort.signal,
             onChunk: (chunk) => {
-              this.emit(makeAcpChunkNotification(sessionId, chunk))
+              const notif = makeAcpChunkNotification(sessionId, chunk)
+              this.observeUpdate(notif)
+              this.emit(notif)
             }
           })
         } catch (err) {
+          this.turns.delete(sessionId)
           if (abort.signal.aborted && !this.closing) {
             this.emit({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'cancelled' } })
             return
@@ -541,6 +623,7 @@ export class FoundryAcpStdioBridge {
           if (entry.abort === abort) entry.abort = undefined
         }
 
+        await this.finishTurn(sessionId, entry.foundrySessionId)
         this.emit({
           jsonrpc: '2.0',
           id: msg.id,
@@ -585,7 +668,7 @@ async function runCli(): Promise<void> {
         'Standalone NDJSON stdio ACP bridge for Microsoft Foundry Hosted Agents.',
         '',
         'Usage:',
-        '  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local]',
+        '  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local] [--artifact-sync on|off]',
         '  node dist/acp-bridge.mjs [flags] auth login [--force]   Sign in via Azure CLI (skipped if already signed in)',
         '  node dist/acp-bridge.mjs [flags] auth status            Show Entra ID sign-in status (exit 1 if signed out)',
         '  node dist/acp-bridge.mjs [flags] auth logout            Explain how to sign out (use "az logout")',
@@ -597,6 +680,7 @@ async function runCli(): Promise<void> {
         '  FOUNDRY_TENANT_ID          Optional Entra ID tenant ID/domain (cross-tenant)',
         '  FOUNDRY_TRANSPORT          auto | acp-ws | http-invocations | http-responses',
         '  FOUNDRY_CAPABILITY_POLICY  remote-only (default) | scoped-local',
+        '  FOUNDRY_ARTIFACT_SYNC      on (default) | off; download files the agent links in its answer into the session cwd',
         ''
       ].join('\n')
     )
@@ -658,7 +742,8 @@ async function runCli(): Promise<void> {
     config,
     agentName: config.defaultAgent,
     auth,
-    foundrySessionId: args.sessionId
+    foundrySessionId: args.sessionId,
+    artifactSync: args.artifactSync ?? !/^(off|0|false|no)$/i.test(process.env.FOUNDRY_ARTIFACT_SYNC ?? '')
   })
 
   const rl = readline.createInterface({

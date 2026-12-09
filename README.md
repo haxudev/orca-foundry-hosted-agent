@@ -128,11 +128,13 @@ Supported flags (unknown flags and invalid values are rejected with a non-zero e
 - `--transport <auto|acp-ws|http-invocations|http-responses>`
 - `--policy <remote-only|scoped-local>`
 - `--session-id <id>` (Foundry `agent_session_id` for the first ACP session)
+- `--artifact-sync <on|off>` (default `on`; env `FOUNDRY_ARTIFACT_SYNC=off` disables)
 - `--check` (auth + agent discovery probe, prints JSON), `--version`, `--help`
 - `auth login [--force]` (alias `login`), `auth status`, `auth logout` — Entra ID sign-in delegated to Azure CLI for `https://ai.azure.com`; flags may come before or after the subcommand. `login` skips `az login` when already signed in unless `--force`; `logout` only explains `az logout`; tokens are never printed.
 - `--profile <value>` / `--acp` are accepted and ignored for ACP host-probe compatibility.
 
 Behavior guarantees:
+- **Artifact sync**: Hosted agents run in a remote Linux sandbox, so a file they create (e.g. a `.pptx`) never exists on the local machine by itself. When a turn ends, the bridge looks for file references in the agent's answer (markdown links such as `[deck](deck.pptx)` and absolute sandbox paths such as `/home/session/workspaces/<dir>/deck.pptx`) and downloads them from the session sandbox via the Foundry session files API (`GET .../agents/<agent>/endpoint/sessions/<agent_session_id>/files/content`) into the ACP session's `cwd`, before the prompt result is returned. Downloads are binary-safe and atomic; paths are confined to the `cwd` (no `..`, drive letters, URLs or symlink escapes), capped at 256 MiB per file and 25 files per turn, and failures are logged to stderr without failing the turn. Existing local files with the same name are overwritten. Disable with `--artifact-sync off` or `FOUNDRY_ARTIFACT_SYNC=off`.
 - Requests are handled in order, but `session/cancel` and client replies to server requests are processed immediately, even while a prompt is running. HTTP cancels return `stopReason: "cancelled"`.
 - Each ACP `session/new` over HTTP gets its own Foundry `agent_session_id` (the first one uses `--session-id` if given).
 - Closing stdin aborts in-flight work and exits; the bridge does not wait for a running prompt.

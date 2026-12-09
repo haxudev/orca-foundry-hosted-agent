@@ -204,6 +204,21 @@ export function toWebSocketUrl(
   return `${wsBase}/agents/${encodeURIComponent(safeAgent)}/endpoint/protocols/invocations_ws?${params.toString()}`
 }
 
+export function toSessionFilesUrl(
+  endpoint: string,
+  agentName: string,
+  agentSessionId: string,
+  kind: 'content' | 'list',
+  remotePath: string,
+  apiVersion: string = DEFAULT_API_VERSION
+): string {
+  const base = normalizeEndpoint(endpoint)
+  const safeAgent = validateAgentName(agentName)
+  const params = new URLSearchParams({ 'api-version': apiVersion, path: remotePath })
+  const suffix = kind === 'content' ? 'files/content' : 'files'
+  return `${base}/agents/${encodeURIComponent(safeAgent)}/endpoint/sessions/${encodeURIComponent(agentSessionId)}/${suffix}?${params.toString()}`
+}
+
 export function toHttpProtocolUrl(
   endpoint: string,
   agentName: string,

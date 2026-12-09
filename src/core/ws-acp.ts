@@ -418,7 +418,7 @@ export async function runAcpWsPrompt(params: {
       clientInfo: {
         name: 'foundry-hosted-agents',
         title: 'Foundry Hosted Agents (Orca Plugin)',
-        version: '0.1.2'
+        version: '0.1.3'
       }
     })) as {
       agentInfo?: { name?: string; title?: string; version?: string }
