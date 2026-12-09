@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Build, Typecheck & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install devDependencies
+        run: npm ci
+
+      - name: Build bundles
+        run: npm run build
+
+      - name: Typecheck core, bridge, MCP server, and tests
+        run: npx tsc -p tsconfig.core.json --noEmit
+
+      - name: Run unit and integration test suite
+        run: npm run test:core
+
+      - name: Verify committed production bundles are fresh
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain -- dist)" ]; then
+            echo "ERROR: dist/ is stale or has untracked bundles; run npm run build and commit"
+            git status --porcelain -- dist
+            exit 1
+          fi
+          if git ls-files node_modules | grep -q .; then
+            echo "ERROR: node_modules must never be tracked in Git"
+            exit 1
+          fi
+# Panel/worker typecheck, `orca plugin test|validate|check` need the Orca CLI (and generated
+# .orca/types); run `npm run verify` locally with Orca installed for those.

@@ -1,0 +1,1632 @@
+#!/usr/bin/env node
+
+// src/mcp/server.ts
+import * as readline from "node:readline";
+
+// src/core/auth.ts
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+// src/core/config.ts
+var DEFAULT_TOKEN_RESOURCE = "https://ai.azure.com";
+var DEFAULT_API_VERSION = "v1";
+var DEFAULT_REQUEST_TIMEOUT_MS = 6e4;
+var DEFAULT_IDLE_TIMEOUT_SECONDS = 3600;
+var SAFE_TENANT_RE = /^[a-zA-Z0-9][a-zA-Z0-9.-]{0,127}$/;
+var SAFE_AGENT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+function isLocalhostHost(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+function normalizeEndpoint(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Foundry project endpoint is required.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Foundry project endpoint URL: "${trimmed}"`);
+  }
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocalhostHost(parsed.hostname))) {
+    throw new Error("Foundry project endpoint must use https:// (http:// is allowed only for localhost testing).");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Foundry project endpoint must not embed credentials.");
+  }
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString().replace(/\/+$/, "");
+}
+function validateTenantId(raw) {
+  if (!raw) return void 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  if (!SAFE_TENANT_RE.test(trimmed)) {
+    throw new Error(`Invalid Entra tenant ID or domain: "${trimmed}"`);
+  }
+  return trimmed;
+}
+function validateAgentName(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || !SAFE_AGENT_NAME_RE.test(trimmed)) {
+    throw new Error(`Invalid Foundry agent name: "${raw}"`);
+  }
+  return trimmed;
+}
+function parseTransportPreference(raw) {
+  if (raw === "acp-ws" || raw === "http-invocations" || raw === "http-responses" || raw === "auto") {
+    return raw;
+  }
+  return "auto";
+}
+function parseCapabilityPolicy(raw) {
+  if (raw === "scoped-local") return "scoped-local";
+  return "remote-only";
+}
+function validateTokenResource(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Invalid Entra token resource URL: "${raw}"`);
+  }
+  if (url.protocol !== "https:" || !/^[A-Za-z0-9:/._~-]+$/.test(raw)) {
+    throw new Error(`Invalid Entra token resource URL: "${raw}"`);
+  }
+  return raw;
+}
+var TRUSTED_ENDPOINT_SUFFIXES = [".azure.com", ".azure.us", ".azure.cn"];
+function assertTrustedEndpointOverride(override, configured) {
+  const host = new URL(normalizeEndpoint(override)).hostname;
+  if (isLocalhostHost(host) || host === "[::1]") return;
+  if (configured?.trim()) {
+    try {
+      if (new URL(configured.trim()).hostname === host) return;
+    } catch {
+    }
+  }
+  if (TRUSTED_ENDPOINT_SUFFIXES.some((s) => host.endsWith(s))) return;
+  throw new Error(
+    `Endpoint override host "${host}" is not an Azure host or the configured FOUNDRY_PROJECT_ENDPOINT host; refusing to send credentials there.`
+  );
+}
+function normalizeConfig(input) {
+  const endpoint = normalizeEndpoint(input.endpoint);
+  const tenantId = validateTenantId(input.tenantId);
+  const defaultAgent = input.defaultAgent?.trim() ? validateAgentName(input.defaultAgent) : void 0;
+  const tokenResource = validateTokenResource(input.tokenResource?.trim() || DEFAULT_TOKEN_RESOURCE);
+  const apiVersion = input.apiVersion?.trim() || DEFAULT_API_VERSION;
+  const requestTimeoutMs = typeof input.requestTimeoutMs === "number" && Number.isFinite(input.requestTimeoutMs) && input.requestTimeoutMs >= 1e3 ? Math.floor(input.requestTimeoutMs) : DEFAULT_REQUEST_TIMEOUT_MS;
+  return {
+    endpoint,
+    tenantId,
+    defaultAgent,
+    transportPreference: parseTransportPreference(input.transportPreference),
+    capabilityPolicy: parseCapabilityPolicy(input.capabilityPolicy),
+    tokenResource,
+    apiVersion,
+    requestTimeoutMs,
+    accessTokenOverride: input.accessTokenOverride?.trim() || void 0
+  };
+}
+function resolveConfigFromEnv(env = process.env, overrides = {}) {
+  const endpoint = overrides.endpoint ?? env.FOUNDRY_PROJECT_ENDPOINT ?? "";
+  return normalizeConfig({
+    endpoint,
+    tenantId: overrides.tenantId ?? env.FOUNDRY_TENANT_ID,
+    defaultAgent: overrides.defaultAgent ?? env.FOUNDRY_AGENT_NAME,
+    transportPreference: overrides.transportPreference ?? env.FOUNDRY_TRANSPORT,
+    capabilityPolicy: overrides.capabilityPolicy ?? env.FOUNDRY_CAPABILITY_POLICY,
+    tokenResource: overrides.tokenResource ?? env.FOUNDRY_TOKEN_RESOURCE,
+    apiVersion: overrides.apiVersion ?? env.FOUNDRY_API_VERSION,
+    requestTimeoutMs: overrides.requestTimeoutMs ?? (env.FOUNDRY_TIMEOUT_MS ? Number.parseInt(env.FOUNDRY_TIMEOUT_MS, 10) : void 0),
+    accessTokenOverride: overrides.accessTokenOverride ?? env.FOUNDRY_ACCESS_TOKEN
+  });
+}
+function toAgentsListUrl(endpoint, apiVersion = DEFAULT_API_VERSION) {
+  const base = normalizeEndpoint(endpoint);
+  return `${base}/agents?api-version=${encodeURIComponent(apiVersion)}`;
+}
+function toWebSocketUrl(endpoint, agentName, apiVersion = DEFAULT_API_VERSION, agentSessionId) {
+  const base = normalizeEndpoint(endpoint);
+  const safeAgent = validateAgentName(agentName);
+  const wsBase = base.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
+  const params = new URLSearchParams({ "api-version": apiVersion });
+  if (agentSessionId) {
+    params.set("agent_session_id", agentSessionId);
+  }
+  return `${wsBase}/agents/${encodeURIComponent(safeAgent)}/endpoint/protocols/invocations_ws?${params.toString()}`;
+}
+function toHttpProtocolUrl(endpoint, agentName, protocol, apiVersion = DEFAULT_API_VERSION, agentSessionId) {
+  const base = normalizeEndpoint(endpoint);
+  const safeAgent = validateAgentName(agentName);
+  const params = new URLSearchParams({ "api-version": apiVersion });
+  if (agentSessionId && protocol === "invocations") {
+    params.set("agent_session_id", agentSessionId);
+  }
+  return `${base}/agents/${encodeURIComponent(safeAgent)}/endpoint/protocols/${protocol}?${params.toString()}`;
+}
+
+// src/core/auth.ts
+var execFileAsync = promisify(execFile);
+var REFRESH_BUFFER_MS = 5 * 60 * 1e3;
+var BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{12,}/gi;
+var JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+function redactSecret(input) {
+  return input.replace(BEARER_RE, "$1 [REDACTED]").replace(JWT_RE, "[REDACTED_JWT]");
+}
+function parseExpiryMs(payload) {
+  if (typeof payload.expires_on === "number" && Number.isFinite(payload.expires_on)) {
+    return payload.expires_on > 1e12 ? payload.expires_on : payload.expires_on * 1e3;
+  }
+  if (typeof payload.expires_on === "string" && /^\d+$/.test(payload.expires_on.trim())) {
+    const num = Number.parseInt(payload.expires_on.trim(), 10);
+    return num > 1e12 ? num : num * 1e3;
+  }
+  if (typeof payload.expiresOn === "string") {
+    const parsed = Date.parse(payload.expiresOn);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now() + 45 * 60 * 1e3;
+}
+function diagnoseAzCliFailure(safeMessage, resource, tenantId) {
+  const scope = `${resource}/.default`;
+  const login = tenantId ? `az login --tenant ${tenantId} --scope ${scope}` : `az login --scope ${scope}`;
+  if (/ENOENT|not recognized|command not found/i.test(safeMessage)) {
+    return { kind: "missing-cli", remediation: `Install Azure CLI (\`az\`) and run: ${login}` };
+  }
+  if (/managed identity/i.test(safeMessage) && /tenant/i.test(safeMessage)) {
+    return {
+      kind: "managed-identity-tenant",
+      remediation: "Azure CLI rejects --tenant while signed in with a managed identity (az login --identity). Clear the plugin tenantId setting and rely on the identity's own tenant."
+    };
+  }
+  if (/AADSTS(?:900144|90002|700016|50020|50034|50128|50059)|tenant .*not found|does not exist in tenant/i.test(safeMessage)) {
+    return {
+      kind: "tenant-mismatch",
+      remediation: `The tenant or account does not match the Foundry project. Sign in against the project tenant: ${login}`
+    };
+  }
+  if (/az login|AADSTS(?:50076|50079|50173|70043|70008|700082|65001|160021)|interaction_required|refresh token|expired|not logged in|no subscription|Please run/i.test(safeMessage)) {
+    return { kind: "login-required", remediation: `Azure CLI session needs sign-in or re-authentication: ${login}` };
+  }
+  return { kind: "other", remediation: `Run: ${login}` };
+}
+function diagnoseHttpAuthError(status, bodyText, tenantId) {
+  const safeBody = redactSecret(bodyText).slice(0, 320);
+  const tenantHint = tenantId ? `az login --tenant ${tenantId} --scope ${DEFAULT_TOKEN_RESOURCE}/.default` : `az login --scope ${DEFAULT_TOKEN_RESOURCE}/.default`;
+  if (status === 401) {
+    return {
+      message: `Entra ID authentication failed (HTTP 401, token rejected): ${safeBody || "Unauthorized"}`,
+      remediation: `The token was missing, expired, or for the wrong audience/tenant. Sign in for the Foundry tenant and audience ${DEFAULT_TOKEN_RESOURCE}: ${tenantHint}`
+    };
+  }
+  if (status === 403) {
+    const action = /Microsoft\.[A-Za-z]+\/[A-Za-z0-9/._*-]+\/(?:read|write|action)\b/.exec(bodyText)?.[0];
+    return {
+      message: `Foundry access denied (HTTP 403, authenticated but not authorized): ${safeBody || "Forbidden"}`,
+      remediation: `Your Entra token was accepted, but the identity lacks data-plane permission${action ? ` ${action}` : ""}. Ask a project/account Owner to assign "Azure AI User" (least privilege) on the Foundry account or project, allow a few minutes for propagation, then Refresh. Re-login will not fix this; only check the tenant (${tenantHint}) if you expect a different account.`
+    };
+  }
+  return {
+    message: `Foundry request failed (HTTP ${status}): ${safeBody || "Unexpected response"}`,
+    remediation: "Verify the Foundry project endpoint URL and network reachability."
+  };
+}
+function createDefaultAzRunner() {
+  return {
+    async run(args, signal) {
+      if (process.platform === "win32") {
+        const comspec = process.env.ComSpec || "cmd.exe";
+        const result2 = await execFileAsync(comspec, ["/d", "/s", "/c", "az", ...args], {
+          windowsHide: true,
+          timeout: 3e4,
+          maxBuffer: 2 * 1024 * 1024,
+          signal
+        });
+        return { stdout: String(result2.stdout ?? ""), stderr: String(result2.stderr ?? "") };
+      }
+      const result = await execFileAsync("az", args, {
+        timeout: 3e4,
+        maxBuffer: 2 * 1024 * 1024,
+        signal
+      });
+      return { stdout: String(result.stdout ?? ""), stderr: String(result.stderr ?? "") };
+    }
+  };
+}
+var AzureCliTokenProvider = class {
+  resource;
+  tenantId;
+  accessTokenOverride;
+  runner;
+  cached = null;
+  inFlight = null;
+  constructor(options = {}) {
+    this.resource = options.resource || DEFAULT_TOKEN_RESOURCE;
+    this.tenantId = validateTenantId(options.tenantId);
+    this.accessTokenOverride = options.accessTokenOverride?.trim() || void 0;
+    this.runner = options.runner ?? createDefaultAzRunner();
+  }
+  clearCache() {
+    this.cached = null;
+  }
+  async getToken(options) {
+    if (this.accessTokenOverride) {
+      return {
+        token: this.accessTokenOverride,
+        expiresOnMs: Date.now() + 30 * 60 * 1e3,
+        tenantId: this.tenantId,
+        source: "env"
+      };
+    }
+    const now = Date.now();
+    if (!options?.forceRefresh && this.cached && this.cached.expiresOnMs - now > REFRESH_BUFFER_MS) {
+      return this.cached;
+    }
+    if (!this.inFlight) {
+      this.inFlight = this.fetchFromAzCli(options?.signal).finally(() => {
+        this.inFlight = null;
+      });
+    }
+    return this.inFlight;
+  }
+  async inspect(signal) {
+    try {
+      const token = await this.getToken({ signal });
+      const expiresInSec = Math.max(0, Math.floor((token.expiresOnMs - Date.now()) / 1e3));
+      return {
+        authenticated: true,
+        source: token.source,
+        tenantId: token.tenantId ?? this.tenantId,
+        expiresAt: new Date(token.expiresOnMs).toISOString(),
+        expiresInSec,
+        warning: !this.tenantId && token.source === "az-cli" ? "No explicit tenantId configured; using default Azure CLI tenant. Set tenantId if your Foundry project lives in another tenant." : void 0
+      };
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const safe = redactSecret(raw);
+      return {
+        authenticated: false,
+        tenantId: this.tenantId,
+        error: safe,
+        remediation: diagnoseAzCliFailure(safe, this.resource, this.tenantId).remediation
+      };
+    }
+  }
+  async fetchFromAzCli(signal) {
+    const args = ["account", "get-access-token", "--resource", this.resource, "--output", "json"];
+    if (this.tenantId) {
+      args.push("--tenant", this.tenantId);
+    }
+    let stdout;
+    try {
+      const res = await this.runner.run(args, signal);
+      stdout = res.stdout;
+    } catch (err) {
+      const detail = err instanceof Error ? redactSecret(err.message) : redactSecret(String(err));
+      const stderr = typeof err === "object" && err !== null && "stderr" in err ? redactSecret(String(err.stderr ?? "")) : "";
+      const combined = [detail, stderr].filter(Boolean).join(" \u2014 ");
+      throw new Error(`Azure CLI token acquisition failed for ${this.resource}: ${combined}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(stdout);
+    } catch {
+      throw new Error("Azure CLI returned non-JSON output for get-access-token.");
+    }
+    if (!parsed.accessToken || typeof parsed.accessToken !== "string") {
+      throw new Error("Azure CLI did not return an accessToken field.");
+    }
+    const token = {
+      token: parsed.accessToken,
+      expiresOnMs: parseExpiryMs(parsed),
+      tenantId: parsed.tenant ?? this.tenantId,
+      source: "az-cli"
+    };
+    this.cached = token;
+    return token;
+  }
+};
+
+// src/core/discovery.ts
+function selectTransport(agent, preference = "auto") {
+  if (preference === "acp-ws") {
+    return agent.supportsAcpWs ? "acp-ws" : "unsupported";
+  }
+  if (preference === "http-invocations") {
+    return agent.supportsHttpInvocations ? "http-invocations" : "unsupported";
+  }
+  if (preference === "http-responses") {
+    return agent.supportsHttpResponses ? "http-responses" : "unsupported";
+  }
+  if (agent.supportsAcpWs) return "acp-ws";
+  if (agent.supportsHttpInvocations) return "http-invocations";
+  if (agent.supportsHttpResponses) return "http-responses";
+  return "unsupported";
+}
+function parseAgentItem(raw) {
+  const latest = raw.versions?.latest;
+  const name = raw.name || latest?.name || raw.id;
+  if (!name) return null;
+  const def = latest?.definition;
+  const rawProtocols = def?.protocol_versions ?? def?.container_protocol_versions ?? [];
+  const protocols = rawProtocols.filter((p) => typeof p?.protocol === "string").map((p) => ({
+    protocol: p.protocol,
+    version: typeof p.version === "string" ? p.version : "1.0.0"
+  }));
+  const names = new Set(protocols.map((p) => p.protocol.toLowerCase()));
+  const supportsAcpWs = names.has("invocations_ws");
+  const supportsHttpInvocations = names.has("invocations");
+  const supportsHttpResponses = names.has("responses");
+  const idleRaw = def?.session_configuration?.idle_timeout_seconds ?? def?.idle_timeout_seconds;
+  const idleTimeoutSeconds = typeof idleRaw === "number" && Number.isFinite(idleRaw) && idleRaw > 0 ? idleRaw : DEFAULT_IDLE_TIMEOUT_SECONDS;
+  return {
+    id: raw.id || name,
+    name,
+    version: latest?.version || "latest",
+    kind: def?.kind || "unknown",
+    state: raw.state,
+    status: latest?.status,
+    description: latest?.description || void 0,
+    protocols,
+    supportsAcpWs,
+    supportsHttpInvocations,
+    supportsHttpResponses,
+    recommendedTransport: selectTransport(
+      { supportsAcpWs, supportsHttpInvocations, supportsHttpResponses },
+      "auto"
+    ),
+    idleTimeoutSeconds,
+    createdAt: typeof latest?.created_at === "number" ? latest.created_at : void 0
+  };
+}
+async function discoverAgents(config, auth, options = {}) {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const token = await auth.getToken({ signal: options.signal });
+  const url = toAgentsListUrl(config.endpoint, config.apiVersion);
+  const response = await fetchFn(url, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${token.token}`,
+      Accept: "application/json"
+    },
+    signal: options.signal
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    const diag = diagnoseHttpAuthError(response.status, body, config.tenantId);
+    const err = new Error(diag.message);
+    err.status = response.status;
+    err.remediation = diag.remediation;
+    throw err;
+  }
+  const json = await response.json();
+  const items = Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : [];
+  const parsed = [];
+  for (const item of items) {
+    const summary = parseAgentItem(item);
+    if (summary) parsed.push(summary);
+  }
+  parsed.sort((a, b) => {
+    const rank = (x) => x.supportsAcpWs ? 0 : x.supportsHttpInvocations ? 1 : x.supportsHttpResponses ? 2 : 3;
+    const diff = rank(a) - rank(b);
+    return diff !== 0 ? diff : a.name.localeCompare(b.name);
+  });
+  return parsed;
+}
+
+// src/core/http-acp.ts
+function extractTextFromJsonPayload(payload) {
+  if (typeof payload === "string") return payload;
+  if (!payload || typeof payload !== "object") return "";
+  const obj = payload;
+  if (typeof obj.output_text === "string") return obj.output_text;
+  if (typeof obj.delta === "string") return obj.delta;
+  if (typeof obj.text === "string") return obj.text;
+  if (typeof obj.content === "string") return obj.content;
+  if (typeof obj.message === "string") return obj.message;
+  if (Array.isArray(obj.output)) {
+    const parts = [];
+    for (const item of obj.output) {
+      if (item && typeof item === "object") {
+        const content = item.content;
+        if (Array.isArray(content)) {
+          for (const c of content) {
+            if (c && typeof c === "object" && typeof c.text === "string") {
+              parts.push(c.text);
+            }
+          }
+        } else {
+          const t = extractTextFromJsonPayload(item);
+          if (t) parts.push(t);
+        }
+      }
+    }
+    if (parts.length > 0) return parts.join("");
+  }
+  if (Array.isArray(obj.choices)) {
+    const parts = [];
+    for (const ch of obj.choices) {
+      if (ch && typeof ch === "object") {
+        const delta = ch.delta;
+        const message = ch.message;
+        if (typeof delta?.content === "string") parts.push(delta.content);
+        else if (typeof message?.content === "string") parts.push(message.content);
+      }
+    }
+    if (parts.length > 0) return parts.join("");
+  }
+  return "";
+}
+async function invokeHttpAgent(params) {
+  const fetchFn = params.fetchImpl ?? globalThis.fetch;
+  const token = await params.auth.getToken({ signal: params.signal });
+  const url = toHttpProtocolUrl(
+    params.config.endpoint,
+    params.agentName,
+    params.protocol,
+    params.config.apiVersion,
+    params.foundrySessionId
+  );
+  const bodyPayload = params.protocol === "responses" ? {
+    input: params.prompt,
+    stream: true
+  } : {
+    input: params.prompt,
+    messages: [{ role: "user", content: params.prompt }],
+    stream: true
+  };
+  const response = await fetchFn(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token.token}`,
+      "Content-Type": "application/json",
+      Accept: "text/event-stream, application/json"
+    },
+    body: JSON.stringify(bodyPayload),
+    signal: params.signal
+  });
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => "");
+    const diag = diagnoseHttpAuthError(response.status, errBody, params.config.tenantId);
+    const err = new Error(`${diag.message} ${diag.remediation}`);
+    err.status = response.status;
+    err.remediation = diag.remediation;
+    throw err;
+  }
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("text/event-stream") && response.body) {
+    return consumeSseStream(response.body, params.protocol, params.foundrySessionId, params.onChunk);
+  }
+  const rawText = await response.text();
+  if (contentType.includes("application/json") || rawText.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawText);
+      const text = extractTextFromJsonPayload(parsed) || rawText;
+      if (text) params.onChunk?.(text);
+      return {
+        text,
+        protocol: params.protocol,
+        foundrySessionId: params.foundrySessionId,
+        responseId: typeof parsed.id === "string" ? parsed.id : void 0
+      };
+    } catch {
+    }
+  }
+  const safe = redactSecret(rawText);
+  if (safe) params.onChunk?.(safe);
+  return {
+    text: safe,
+    protocol: params.protocol,
+    foundrySessionId: params.foundrySessionId
+  };
+}
+async function consumeSseStream(body, protocol, foundrySessionId, onChunk) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const chunks = [];
+  let responseId;
+  const deltaKeys = /* @__PURE__ */ new Set();
+  const handleDataLine = (data) => {
+    const raw = data.startsWith(" ") ? data.slice(1) : data;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "[DONE]") return;
+    let parsed = null;
+    try {
+      const value = JSON.parse(trimmed);
+      if (value && typeof value === "object" && !Array.isArray(value)) parsed = value;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      chunks.push(raw);
+      onChunk?.(raw);
+      return;
+    }
+    const nested = parsed.response;
+    if (!responseId) {
+      if (typeof nested?.id === "string") responseId = nested.id;
+      else if (typeof parsed.id === "string") responseId = parsed.id;
+    }
+    const eventType = typeof parsed.type === "string" ? parsed.type : "";
+    if (eventType === "error" || eventType === "response.failed" || eventType === "response.incomplete") {
+      const errObj = parsed.error ?? parsed.response?.error;
+      const msg = typeof errObj === "string" ? errObj : typeof errObj?.message === "string" ? errObj.message : typeof parsed.message === "string" ? parsed.message : eventType;
+      throw new Error(`Foundry stream reported ${eventType}: ${redactSecret(msg)}`);
+    }
+    if (eventType.startsWith("response.")) {
+      const key = `${String(parsed.item_id ?? "")}:${String(parsed.content_index ?? "")}`;
+      if (eventType === "response.output_text.delta" && typeof parsed.delta === "string") {
+        deltaKeys.add(key);
+        chunks.push(parsed.delta);
+        onChunk?.(parsed.delta);
+      } else if (eventType === "response.output_text.done" && typeof parsed.text === "string" && !deltaKeys.has(key)) {
+        chunks.push(parsed.text);
+        onChunk?.(parsed.text);
+      }
+      return;
+    }
+    const piece = extractTextFromJsonPayload(parsed);
+    if (piece) {
+      chunks.push(piece);
+      onChunk?.(piece);
+    }
+  };
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.startsWith("data:")) {
+          handleDataLine(line.slice(5));
+        }
+      }
+    }
+    if (buffer.startsWith("data:")) {
+      handleDataLine(buffer.slice(5));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return {
+    text: chunks.join(""),
+    protocol,
+    foundrySessionId,
+    responseId
+  };
+}
+
+// src/core/sessions.ts
+import { randomUUID } from "node:crypto";
+var MemorySessionStorage = class {
+  data = {};
+  async load() {
+    return { ...this.data };
+  }
+  async save(records) {
+    this.data = { ...records };
+  }
+};
+var SessionManager = class {
+  storage;
+  now;
+  safetyMarginMs;
+  constructor(storage = new MemorySessionStorage(), options = {}) {
+    this.storage = storage;
+    this.now = options.now ?? (() => Date.now());
+    this.safetyMarginMs = options.safetyMarginMs ?? 3e4;
+  }
+  isExpired(record) {
+    const ttlMs = Math.max(6e4, record.idleTimeoutSeconds * 1e3 - this.safetyMarginMs);
+    return this.now() - record.lastUsedAt >= ttlMs;
+  }
+  async list() {
+    const map = await this.storage.load();
+    return Object.values(map).sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  }
+  async get(sessionKey) {
+    const map = await this.storage.load();
+    return map[sessionKey] ?? null;
+  }
+  async getOrCreate(params) {
+    const map = await this.storage.load();
+    const existing = map[params.sessionKey];
+    const now = this.now();
+    if (existing && !params.forceNew && existing.agentName === params.agentName && existing.protocol === params.protocol && !this.isExpired(existing)) {
+      const updated = { ...existing, lastUsedAt: now };
+      map[params.sessionKey] = updated;
+      await this.storage.save(map);
+      return { record: updated, rotated: false };
+    }
+    const reason = !existing ? "new" : params.forceNew ? "forced" : existing.agentName !== params.agentName || existing.protocol !== params.protocol ? "agent-changed" : "expired";
+    const fresh = {
+      sessionKey: params.sessionKey,
+      agentName: params.agentName,
+      foundrySessionId: randomUUID(),
+      protocol: params.protocol,
+      createdAt: now,
+      lastUsedAt: now,
+      idleTimeoutSeconds: params.idleTimeoutSeconds ?? DEFAULT_IDLE_TIMEOUT_SECONDS,
+      turnCount: 0
+    };
+    map[params.sessionKey] = fresh;
+    await this.storage.save(map);
+    return { record: fresh, rotated: true, reason };
+  }
+  async updateAcpSessionId(sessionKey, acpSessionId) {
+    const map = await this.storage.load();
+    const existing = map[sessionKey];
+    if (!existing) return null;
+    const updated = {
+      ...existing,
+      acpSessionId,
+      lastUsedAt: this.now()
+    };
+    map[sessionKey] = updated;
+    await this.storage.save(map);
+    return updated;
+  }
+  async touch(sessionKey, acpSessionId) {
+    const map = await this.storage.load();
+    const existing = map[sessionKey];
+    if (!existing) return;
+    map[sessionKey] = {
+      ...existing,
+      ...acpSessionId ? { acpSessionId } : {},
+      lastUsedAt: this.now(),
+      turnCount: (existing.turnCount ?? 0) + 1
+    };
+    await this.storage.save(map);
+  }
+  async reset(sessionKey) {
+    const map = await this.storage.load();
+    if (!(sessionKey in map)) return false;
+    delete map[sessionKey];
+    await this.storage.save(map);
+    return true;
+  }
+  async resetAll() {
+    const map = await this.storage.load();
+    const count = Object.keys(map).length;
+    if (count > 0) {
+      await this.storage.save({});
+    }
+    return count;
+  }
+};
+
+// src/core/rfc6455-client.ts
+import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import https from "node:https";
+var WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+var OP_CONTINUATION = 0;
+var OP_TEXT = 1;
+var OP_BINARY = 2;
+var OP_CLOSE = 8;
+var OP_PING = 9;
+var OP_PONG = 10;
+var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  readyState = _MinimalWebSocket.CONNECTING;
+  socket = null;
+  req = null;
+  rxBuffer = Buffer.alloc(0);
+  fragOpcode = null;
+  fragChunks = [];
+  closeEmitted = false;
+  closeSent = false;
+  constructor(url, options = {}) {
+    super();
+    this.initiateHandshake(url, options);
+  }
+  send(data) {
+    if (this.readyState !== _MinimalWebSocket.OPEN || !this.socket) {
+      throw new Error("WebSocket is not open.");
+    }
+    const isString = typeof data === "string";
+    const payload = isString ? Buffer.from(data, "utf8") : data;
+    this.writeFrame(isString ? OP_TEXT : OP_BINARY, payload);
+  }
+  ping(payload = Buffer.alloc(0)) {
+    if (this.readyState !== _MinimalWebSocket.OPEN || !this.socket) return;
+    this.writeFrame(OP_PING, payload);
+  }
+  close(code = 1e3, reason = "") {
+    if (this.readyState === _MinimalWebSocket.CLOSED || this.readyState === _MinimalWebSocket.CLOSING) {
+      return;
+    }
+    if (this.readyState === _MinimalWebSocket.CONNECTING) {
+      this.terminate();
+      return;
+    }
+    this.readyState = _MinimalWebSocket.CLOSING;
+    if (!this.closeSent && this.socket) {
+      this.closeSent = true;
+      const reasonBuf = Buffer.from(reason, "utf8");
+      const payload = Buffer.alloc(2 + reasonBuf.length);
+      payload.writeUInt16BE(code, 0);
+      reasonBuf.copy(payload, 2);
+      try {
+        this.writeFrame(OP_CLOSE, payload);
+      } catch {
+      }
+    }
+    this.socket?.end();
+  }
+  terminate() {
+    this.readyState = _MinimalWebSocket.CLOSED;
+    if (this.req) {
+      this.req.destroy();
+      this.req = null;
+    }
+    if (this.socket) {
+      this.socket.destroy();
+      this.socket = null;
+    }
+    this.emitCloseOnce(1006, "terminated");
+  }
+  initiateHandshake(rawUrl, options) {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (err) {
+      queueMicrotask(() => this.fail(new Error(`Invalid WebSocket URL: ${String(err)}`)));
+      return;
+    }
+    const isSecure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+    const key = randomBytes(16).toString("base64");
+    const expectedAccept = createHash("sha1").update(key + WS_MAGIC_GUID).digest("base64");
+    const headers = {
+      ...options.headers ?? {},
+      Upgrade: "websocket",
+      Connection: "Upgrade",
+      "Sec-WebSocket-Key": key,
+      "Sec-WebSocket-Version": "13"
+    };
+    const requestFn = isSecure ? https.request : http.request;
+    const req = requestFn({
+      protocol: isSecure ? "https:" : "http:",
+      hostname: parsed.hostname,
+      port: parsed.port || (isSecure ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: "GET",
+      headers,
+      timeout: options.handshakeTimeout ?? 3e4
+    });
+    this.req = req;
+    req.on("timeout", () => {
+      req.destroy(new Error("WebSocket handshake timed out."));
+    });
+    req.on("error", (err) => {
+      this.fail(err);
+    });
+    req.on("response", (res) => {
+      this.req = null;
+      this.readyState = _MinimalWebSocket.CLOSED;
+      if (this.listenerCount("unexpected-response") > 0) {
+        this.emit("unexpected-response", req, res);
+      } else {
+        res.resume();
+        this.fail(new Error(`Unexpected server response: ${res.statusCode ?? "unknown"}`));
+      }
+    });
+    req.on("upgrade", (res, socket, head) => {
+      this.req = null;
+      const accept = res.headers["sec-websocket-accept"];
+      if (accept !== expectedAccept) {
+        socket.destroy();
+        this.fail(new Error("Invalid Sec-WebSocket-Accept header during WebSocket handshake."));
+        return;
+      }
+      this.socket = socket;
+      this.readyState = _MinimalWebSocket.OPEN;
+      socket.on("data", (chunk) => this.onData(chunk));
+      socket.on("error", (err) => {
+        if (this.readyState !== _MinimalWebSocket.CLOSED) {
+          this.emit("error", err);
+        }
+      });
+      socket.on("close", () => {
+        this.readyState = _MinimalWebSocket.CLOSED;
+        this.socket = null;
+        this.emitCloseOnce(1006, "");
+      });
+      this.emit("open");
+      if (head && head.length > 0) {
+        this.onData(head);
+      }
+    });
+    req.end();
+  }
+  fail(err) {
+    this.readyState = _MinimalWebSocket.CLOSED;
+    this.emit("error", err);
+    this.emitCloseOnce(1006, err.message);
+  }
+  emitCloseOnce(code, reason) {
+    if (this.closeEmitted) return;
+    this.closeEmitted = true;
+    this.emit("close", code, Buffer.from(reason, "utf8"));
+  }
+  writeFrame(opcode, payload) {
+    if (!this.socket) return;
+    const len = payload.length;
+    const mask = randomBytes(4);
+    let headerLen = 2 + 4;
+    if (len >= 126 && len <= 65535) {
+      headerLen += 2;
+    } else if (len > 65535) {
+      headerLen += 8;
+    }
+    const frame = Buffer.allocUnsafe(headerLen + len);
+    frame[0] = 128 | opcode & 15;
+    let offset = 2;
+    if (len < 126) {
+      frame[1] = 128 | len;
+    } else if (len <= 65535) {
+      frame[1] = 128 | 126;
+      frame.writeUInt16BE(len, 2);
+      offset = 4;
+    } else {
+      frame[1] = 128 | 127;
+      frame.writeBigUInt64BE(BigInt(len), 2);
+      offset = 10;
+    }
+    mask.copy(frame, offset);
+    offset += 4;
+    for (let i = 0; i < len; i += 1) {
+      frame[offset + i] = payload[i] ^ mask[i & 3];
+    }
+    this.socket.write(frame);
+  }
+  onData(chunk) {
+    this.rxBuffer = this.rxBuffer.length === 0 ? chunk : Buffer.concat([this.rxBuffer, chunk]);
+    while (this.rxBuffer.length >= 2) {
+      const byte0 = this.rxBuffer[0];
+      const byte1 = this.rxBuffer[1];
+      const fin = (byte0 & 128) !== 0;
+      const opcode = byte0 & 15;
+      const masked = (byte1 & 128) !== 0;
+      let payloadLen = byte1 & 127;
+      let offset = 2;
+      if (payloadLen === 126) {
+        if (this.rxBuffer.length < 4) return;
+        payloadLen = this.rxBuffer.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (this.rxBuffer.length < 10) return;
+        const bigLen = this.rxBuffer.readBigUInt64BE(2);
+        if (bigLen > BigInt(Number.MAX_SAFE_INTEGER)) {
+          this.terminate();
+          return;
+        }
+        payloadLen = Number(bigLen);
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      const frameEnd = offset + maskLen + payloadLen;
+      if (this.rxBuffer.length < frameEnd) return;
+      let payload;
+      if (masked) {
+        const maskKey = this.rxBuffer.subarray(offset, offset + 4);
+        payload = Buffer.allocUnsafe(payloadLen);
+        const start = offset + 4;
+        for (let i = 0; i < payloadLen; i += 1) {
+          payload[i] = this.rxBuffer[start + i] ^ maskKey[i & 3];
+        }
+      } else {
+        payload = Buffer.from(this.rxBuffer.subarray(offset, frameEnd));
+      }
+      this.rxBuffer = this.rxBuffer.subarray(frameEnd);
+      this.handleFrame(fin, opcode, payload);
+    }
+  }
+  handleFrame(fin, opcode, payload) {
+    if (opcode === OP_PING) {
+      if (this.readyState === _MinimalWebSocket.OPEN) {
+        this.writeFrame(OP_PONG, payload);
+      }
+      return;
+    }
+    if (opcode === OP_PONG) {
+      this.emit("pong", payload);
+      return;
+    }
+    if (opcode === OP_CLOSE) {
+      let code = 1005;
+      let reason = "";
+      if (payload.length >= 2) {
+        code = payload.readUInt16BE(0);
+        reason = payload.subarray(2).toString("utf8");
+      }
+      if (!this.closeSent && this.socket && this.readyState === _MinimalWebSocket.OPEN) {
+        this.closeSent = true;
+        this.readyState = _MinimalWebSocket.CLOSING;
+        try {
+          this.writeFrame(OP_CLOSE, payload.length >= 2 ? payload.subarray(0, 2) : Buffer.alloc(0));
+        } catch {
+        }
+      }
+      this.readyState = _MinimalWebSocket.CLOSED;
+      this.socket?.end();
+      this.emitCloseOnce(code, reason);
+      return;
+    }
+    if (opcode === OP_TEXT || opcode === OP_BINARY) {
+      if (fin) {
+        this.emit("message", opcode === OP_TEXT ? payload.toString("utf8") : payload);
+      } else {
+        this.fragOpcode = opcode;
+        this.fragChunks = [payload];
+      }
+      return;
+    }
+    if (opcode === OP_CONTINUATION && this.fragOpcode !== null) {
+      this.fragChunks.push(payload);
+      if (fin) {
+        const combined = Buffer.concat(this.fragChunks);
+        const op = this.fragOpcode;
+        this.fragOpcode = null;
+        this.fragChunks = [];
+        this.emit("message", op === OP_TEXT ? combined.toString("utf8") : combined);
+      }
+    }
+  }
+};
+
+// src/core/ws-acp.ts
+function isJsonRpcResponse(msg) {
+  return "id" in msg && !("method" in msg);
+}
+function isJsonRpcRequest(msg) {
+  return "id" in msg && "method" in msg && typeof msg.method === "string";
+}
+function isJsonRpcNotification(msg) {
+  return !("id" in msg) && "method" in msg && typeof msg.method === "string";
+}
+var FoundryWsAcpClient = class {
+  opts;
+  ws = null;
+  keepAliveTimer = null;
+  pending = /* @__PURE__ */ new Map();
+  nextId = 1;
+  connectedTokenExpiresAt = 0;
+  closedByCaller = false;
+  constructor(opts) {
+    this.opts = opts;
+  }
+  get isOpen() {
+    return this.ws !== null && this.ws.readyState === MinimalWebSocket.OPEN;
+  }
+  get tokenNearExpiry() {
+    return this.connectedTokenExpiresAt > 0 && this.connectedTokenExpiresAt - Date.now() < 3 * 60 * 1e3;
+  }
+  async connect(signal) {
+    if (this.isOpen) return;
+    this.closedByCaller = false;
+    const token = await this.opts.auth.getToken({ signal });
+    this.connectedTokenExpiresAt = token.expiresOnMs;
+    const wsUrl = toWebSocketUrl(
+      this.opts.config.endpoint,
+      this.opts.agentName,
+      this.opts.config.apiVersion,
+      this.opts.foundrySessionId
+    );
+    this.opts.onLog?.(`Connecting WebSocket ACP to ${wsUrl}`);
+    await new Promise((resolve, reject) => {
+      const ws = new MinimalWebSocket(wsUrl, {
+        headers: {
+          Authorization: `Bearer ${token.token}`
+        },
+        handshakeTimeout: Math.min(this.opts.config.requestTimeoutMs, 3e4)
+      });
+      let settled = false;
+      const onAbort = () => {
+        if (!settled) {
+          settled = true;
+          ws.terminate();
+          reject(new Error("WebSocket ACP connection aborted."));
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      ws.once("open", () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        this.ws = ws;
+        this.attachHandlers(ws);
+        this.startKeepAlive();
+        resolve();
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const body = Buffer.concat(chunks).toString("utf8");
+          const diag = diagnoseHttpAuthError(res.statusCode ?? 500, body, this.opts.config.tenantId);
+          reject(new Error(`${diag.message} ${diag.remediation}`));
+        });
+      });
+      ws.once("error", (err) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error(`WebSocket ACP error: ${redactSecret(err.message)}`));
+      });
+    });
+  }
+  sendRaw(message) {
+    if (!this.ws || this.ws.readyState !== MinimalWebSocket.OPEN) {
+      throw new Error("WebSocket ACP connection is not open.");
+    }
+    this.ws.send(JSON.stringify(message));
+  }
+  async request(method, params, options = {}) {
+    if (!this.isOpen) {
+      throw new Error(`Cannot send "${method}": WebSocket ACP connection is closed.`);
+    }
+    const id = options.id ?? this.nextId++;
+    const key = String(id);
+    const timeoutMs = options.timeoutMs ?? (method === "session/prompt" ? 0 : this.opts.config.requestTimeoutMs);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(key);
+        reject(new Error(`ACP RPC "${method}" (id=${key}) timed out after ${timeoutMs}ms.`));
+      }, timeoutMs > 0 ? timeoutMs : 2 ** 31 - 1);
+      if (timeoutMs <= 0) timer.unref?.();
+      this.pending.set(key, {
+        resolve: (value) => resolve(value),
+        reject,
+        timer
+      });
+      try {
+        this.sendRaw({
+          jsonrpc: "2.0",
+          id,
+          method,
+          ...params !== void 0 ? { params } : {}
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(key);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+  notify(method, params) {
+    this.sendRaw({
+      jsonrpc: "2.0",
+      method,
+      ...params !== void 0 ? { params } : {}
+    });
+  }
+  async close() {
+    this.closedByCaller = true;
+    this.stopKeepAlive();
+    this.rejectAllPending(new Error("WebSocket ACP connection closed."));
+    if (!this.ws) return;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws.readyState === MinimalWebSocket.OPEN || ws.readyState === MinimalWebSocket.CONNECTING) {
+      await new Promise((resolve) => {
+        const force = setTimeout(() => {
+          ws.terminate();
+          resolve();
+        }, 1500);
+        ws.once("close", () => {
+          clearTimeout(force);
+          resolve();
+        });
+        ws.close(1e3, "client closing");
+      });
+    }
+  }
+  attachHandlers(ws) {
+    ws.on("message", (data) => {
+      const text = typeof data === "string" ? data : data.toString("utf8");
+      let msg;
+      try {
+        msg = JSON.parse(text);
+      } catch {
+        this.opts.onLog?.(`Ignoring non-JSON frame from Foundry WS: ${redactSecret(text.slice(0, 120))}`);
+        return;
+      }
+      if (isJsonRpcResponse(msg)) {
+        const key = String(msg.id);
+        const pending = this.pending.get(key);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pending.delete(key);
+          if (msg.error) {
+            const err = new Error(`ACP error ${msg.error.code}: ${redactSecret(msg.error.message)}`);
+            err.code = msg.error.code;
+            err.data = msg.error.data;
+            pending.reject(err);
+          } else {
+            pending.resolve(msg.result);
+          }
+        }
+        return;
+      }
+      if (isJsonRpcRequest(msg)) {
+        void this.handleServerRequest(msg);
+        return;
+      }
+      if (isJsonRpcNotification(msg)) {
+        this.opts.onNotification?.(msg);
+      }
+    });
+    ws.on("close", (code, reasonBuf) => {
+      this.stopKeepAlive();
+      if (this.ws === ws) this.ws = null;
+      const reason = redactSecret(reasonBuf.toString("utf8"));
+      this.rejectAllPending(new Error(`WebSocket ACP closed (code=${code}${reason ? `: ${reason}` : ""}).`));
+      if (!this.closedByCaller) {
+        this.opts.onClose?.(code, reason);
+      }
+    });
+    ws.on("error", (err) => {
+      this.opts.onLog?.(`WebSocket runtime error: ${redactSecret(err.message)}`);
+    });
+  }
+  async handleServerRequest(req) {
+    if (!this.opts.onServerRequest) {
+      if (req.method === "session/request_permission") {
+        this.sendRaw({ jsonrpc: "2.0", id: req.id, result: { outcome: { outcome: "cancelled" } } });
+        return;
+      }
+      this.sendRaw({
+        jsonrpc: "2.0",
+        id: req.id,
+        error: {
+          code: -32601,
+          message: `Client capability "${req.method}" is not enabled under remote-only policy.`
+        }
+      });
+      return;
+    }
+    try {
+      const response = await this.opts.onServerRequest(req);
+      if (this.isOpen) this.sendRaw(response);
+    } catch (err) {
+      if (this.isOpen) {
+        this.sendRaw({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: {
+            code: -32603,
+            message: redactSecret(err instanceof Error ? err.message : String(err))
+          }
+        });
+      }
+    }
+  }
+  startKeepAlive() {
+    this.stopKeepAlive();
+    const interval = this.opts.keepAliveIntervalMs ?? 25e3;
+    if (interval <= 0) return;
+    this.keepAliveTimer = setInterval(() => {
+      if (this.ws && this.ws.readyState === MinimalWebSocket.OPEN) {
+        try {
+          this.ws.ping();
+        } catch {
+        }
+      }
+    }, interval);
+    this.keepAliveTimer.unref?.();
+  }
+  stopKeepAlive() {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+  rejectAllPending(error) {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    this.pending.clear();
+  }
+};
+function extractUpdateText(notification) {
+  if (notification.method !== "session/update") return null;
+  const update = notification.params?.update;
+  if (!update) return null;
+  if (update.sessionUpdate === "agent_message_chunk") {
+    const content = update.content;
+    if (content?.type === "text" && typeof content.text === "string") {
+      return content.text;
+    }
+  }
+  return null;
+}
+async function runAcpWsPrompt(params) {
+  const chunks = [];
+  const client = new FoundryWsAcpClient({
+    config: params.config,
+    agentName: params.agentName,
+    auth: params.auth,
+    foundrySessionId: params.foundrySessionId,
+    onNotification: (notif) => {
+      const piece = extractUpdateText(notif);
+      if (piece) {
+        chunks.push(piece);
+        params.onChunk?.(piece);
+      }
+    }
+  });
+  let acpSessionId = params.existingAcpSessionId;
+  const onAbort = () => {
+    if (acpSessionId && client.isOpen) {
+      try {
+        client.notify("session/cancel", { sessionId: acpSessionId });
+      } catch {
+      }
+    }
+    setTimeout(() => void client.close(), 1500).unref?.();
+  };
+  params.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await client.connect(params.signal);
+    const initResult = await client.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: {
+        name: "foundry-hosted-agents",
+        title: "Foundry Hosted Agents (Orca Plugin)",
+        version: "0.1.0"
+      }
+    });
+    let modelId;
+    if (acpSessionId) {
+      try {
+        await client.request("session/load", {
+          sessionId: acpSessionId,
+          cwd: params.cwd ?? "/",
+          mcpServers: []
+        });
+      } catch {
+        acpSessionId = void 0;
+      }
+    }
+    if (!acpSessionId) {
+      const sessionRes = await client.request("session/new", {
+        cwd: params.cwd ?? "/",
+        mcpServers: []
+      });
+      if (!sessionRes?.sessionId) {
+        throw new Error("Foundry ACP agent did not return a sessionId from session/new.");
+      }
+      acpSessionId = sessionRes.sessionId;
+      modelId = sessionRes.models?.currentModelId;
+    }
+    const promptRes = await client.request("session/prompt", {
+      sessionId: acpSessionId,
+      prompt: [{ type: "text", text: params.prompt }]
+    });
+    return {
+      text: chunks.join(""),
+      acpSessionId,
+      stopReason: promptRes?.stopReason,
+      agentInfo: initResult?.agentInfo,
+      modelId
+    };
+  } catch (err) {
+    if (params.signal?.aborted && acpSessionId) {
+      return { text: chunks.join(""), acpSessionId, stopReason: "cancelled" };
+    }
+    throw err;
+  } finally {
+    params.signal?.removeEventListener("abort", onAbort);
+    await client.close();
+  }
+}
+
+// src/mcp/server.ts
+var SERVER_NAME = "foundry-hosted-agents";
+var SERVER_VERSION = "0.1.0";
+var MCP_PROTOCOL_VERSION = "2024-11-05";
+var TOOL_DEFINITIONS = [
+  {
+    name: "foundry_list_agents",
+    description: "Discover hosted agents in an Microsoft Foundry project and inspect their supported protocols (invocations_ws ACP, HTTP invocations, or responses).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        endpoint: {
+          type: "string",
+          description: "Optional Microsoft Foundry project endpoint override (defaults to FOUNDRY_PROJECT_ENDPOINT)."
+        },
+        tenantId: {
+          type: "string",
+          description: "Optional Microsoft Entra ID tenant ID or domain for cross-tenant authentication."
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "foundry_invoke_agent",
+    description: "Send a prompt to an Microsoft Foundry hosted agent using its best available protocol (native ACP invocations_ws or HTTP invocations/responses) with sticky session continuity.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "The prompt or task to send to the hosted agent."
+        },
+        agentName: {
+          type: "string",
+          description: "Target hosted agent name (defaults to FOUNDRY_AGENT_NAME)."
+        },
+        sessionKey: {
+          type: "string",
+          description: 'Logical session key for multi-turn continuity (defaults to "default").'
+        },
+        endpoint: {
+          type: "string",
+          description: "Optional Microsoft Foundry project endpoint override."
+        },
+        tenantId: {
+          type: "string",
+          description: "Optional Entra ID tenant ID override."
+        }
+      },
+      required: ["prompt"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "foundry_reset_session",
+    description: "Reset a cached Foundry hosted agent session mapping so the next prompt starts a fresh agent_session_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionKey: {
+          type: "string",
+          description: "Logical session key to reset (omit to reset all active MCP sessions)."
+        }
+      },
+      additionalProperties: false
+    }
+  }
+];
+var FoundryMcpServer = class {
+  env;
+  sessions;
+  emit;
+  log;
+  constructor(options) {
+    this.env = options?.env ?? process.env;
+    this.sessions = options?.sessions ?? new SessionManager(new MemorySessionStorage());
+    this.emit = options?.emit ?? ((msg) => process.stdout.write(`${JSON.stringify(msg)}
+`));
+    this.log = options?.log ?? ((msg) => process.stderr.write(`[foundry-mcp] ${redactSecret(msg)}
+`));
+  }
+  async handleRequest(req) {
+    if (req.id === void 0) {
+      return;
+    }
+    const id = req.id;
+    try {
+      if (req.method === "initialize") {
+        this.emit({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: { tools: {} },
+            serverInfo: {
+              name: SERVER_NAME,
+              version: SERVER_VERSION
+            }
+          }
+        });
+        return;
+      }
+      if (req.method === "ping") {
+        this.emit({ jsonrpc: "2.0", id, result: {} });
+        return;
+      }
+      if (req.method === "tools/list") {
+        this.emit({
+          jsonrpc: "2.0",
+          id,
+          result: { tools: TOOL_DEFINITIONS }
+        });
+        return;
+      }
+      if (req.method === "tools/call") {
+        const name = typeof req.params?.name === "string" ? req.params.name : "";
+        const args = req.params?.arguments && typeof req.params.arguments === "object" ? req.params.arguments : {};
+        const result = await this.executeTool(name, args);
+        this.emit({ jsonrpc: "2.0", id, result });
+        return;
+      }
+      this.emit({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32601,
+          message: `Unknown MCP method: "${req.method}".`
+        }
+      });
+    } catch (err) {
+      const message = redactSecret(err instanceof Error ? err.message : String(err));
+      this.log(`Error handling ${req.method}: ${message}`);
+      this.emit({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: `Error: ${message}` }],
+          isError: true
+        }
+      });
+    }
+  }
+  resolveRuntimeConfig(args) {
+    const endpointArg = typeof args.endpoint === "string" && args.endpoint.trim() ? args.endpoint : void 0;
+    if (endpointArg) assertTrustedEndpointOverride(endpointArg, this.env.FOUNDRY_PROJECT_ENDPOINT);
+    return resolveConfigFromEnv(this.env, {
+      endpoint: endpointArg,
+      tenantId: typeof args.tenantId === "string" ? args.tenantId : void 0,
+      defaultAgent: typeof args.agentName === "string" ? args.agentName : void 0
+    });
+  }
+  async executeTool(name, args) {
+    if (name === "foundry_reset_session") {
+      const key = typeof args.sessionKey === "string" && args.sessionKey.trim() ? args.sessionKey.trim() : void 0;
+      if (key) {
+        const removed = await this.sessions.reset(key);
+        return {
+          content: [
+            {
+              type: "text",
+              text: removed ? `Reset Foundry session "${key}".` : `No active Foundry session found for key "${key}".`
+            }
+          ]
+        };
+      }
+      const count = await this.sessions.resetAll();
+      return {
+        content: [{ type: "text", text: `Reset ${count} active Foundry session(s).` }]
+      };
+    }
+    const config = this.resolveRuntimeConfig(args);
+    const auth = new AzureCliTokenProvider({
+      resource: config.tokenResource,
+      tenantId: config.tenantId,
+      accessTokenOverride: config.accessTokenOverride
+    });
+    if (name === "foundry_list_agents") {
+      const agents = await discoverAgents(config, auth);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                endpoint: config.endpoint,
+                count: agents.length,
+                agents: agents.map((a) => ({
+                  name: a.name,
+                  version: a.version,
+                  protocols: a.protocols,
+                  recommendedTransport: selectTransport(a, config.transportPreference),
+                  idleTimeoutSeconds: a.idleTimeoutSeconds
+                }))
+              },
+              null,
+              2
+            )
+          }
+        ]
+      };
+    }
+    if (name === "foundry_invoke_agent") {
+      const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+      if (!prompt) {
+        return {
+          content: [{ type: "text", text: 'Error: "prompt" must be a non-empty string.' }],
+          isError: true
+        };
+      }
+      const agentName = validateAgentName(
+        typeof args.agentName === "string" && args.agentName.trim() ? args.agentName : config.defaultAgent || ""
+      );
+      const sessionKey = typeof args.sessionKey === "string" && args.sessionKey.trim() ? args.sessionKey.trim() : `mcp:${agentName}`;
+      const agents = await discoverAgents(config, auth);
+      const agentInfo = agents.find((a) => a.name === agentName);
+      const transport = agentInfo ? selectTransport(agentInfo, config.transportPreference) : config.transportPreference === "auto" ? "acp-ws" : config.transportPreference;
+      if (transport === "unsupported") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error: Agent "${agentName}" does not advertise a supported protocol (invocations_ws, invocations, or responses).`
+            }
+          ],
+          isError: true
+        };
+      }
+      const idleTimeoutSeconds = agentInfo?.idleTimeoutSeconds ?? DEFAULT_IDLE_TIMEOUT_SECONDS;
+      const { record } = await this.sessions.getOrCreate({
+        sessionKey,
+        agentName,
+        protocol: transport,
+        idleTimeoutSeconds
+      });
+      if (transport === "acp-ws") {
+        const result = await runAcpWsPrompt({
+          config,
+          agentName,
+          auth,
+          foundrySessionId: record.foundrySessionId,
+          existingAcpSessionId: record.acpSessionId,
+          prompt
+        });
+        await this.sessions.touch(sessionKey, result.acpSessionId);
+        return {
+          content: [{ type: "text", text: result.text || "(Empty response from Foundry ACP agent)" }]
+        };
+      }
+      const httpRes = await invokeHttpAgent({
+        config,
+        agentName,
+        protocol: transport === "http-responses" ? "responses" : "invocations",
+        auth,
+        prompt,
+        foundrySessionId: record.foundrySessionId
+      });
+      await this.sessions.touch(sessionKey);
+      return {
+        content: [{ type: "text", text: httpRes.text || "(Empty response from Foundry HTTP agent)" }]
+      };
+    }
+    return {
+      content: [{ type: "text", text: `Unknown tool: "${name}".` }],
+      isError: true
+    };
+  }
+};
+function startStdioServer() {
+  const server = new FoundryMcpServer();
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let queue = Promise.resolve();
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      process.stderr.write(`[foundry-mcp] Ignoring malformed JSON line.
+`);
+      return;
+    }
+    queue = queue.then(() => server.handleRequest(parsed));
+  });
+}
+var invokedAsMain = typeof process.argv[1] === "string" && (process.argv[1].endsWith("mcp-server.mjs") || process.argv[1].endsWith("server.ts"));
+if (invokedAsMain) {
+  startStdioServer();
+}
+export {
+  FoundryMcpServer
+};

@@ -1,0 +1,120 @@
+{
+  "manifestVersion": 2,
+  "id": "foundry-hosted-agents",
+  "name": "Foundry Hosted Agents (Unofficial)",
+  "version": "0.1.0",
+  "description": "Unofficial community plugin (not affiliated with Microsoft): connect Orca to Microsoft Foundry Hosted Agents with Entra ID auth, dynamic discovery, and an opt-in native ACP bridge.",
+  "author": {
+    "name": "haxudev",
+    "url": "https://github.com/haxudev"
+  },
+  "repository": "https://github.com/haxudev/orca-foundry-hosted-agent",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Foundry Hosted Agents (Unofficial) community plugin for Orca"
+  },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "settings": [
+      {
+        "key": "projectEndpoint",
+        "type": "string",
+        "title": "Foundry Project Endpoint",
+        "description": "Microsoft Foundry project endpoint URL (https://<account>.services.ai.azure.com/api/projects/<project>).",
+        "default": ""
+      },
+      {
+        "key": "tenantId",
+        "type": "string",
+        "title": "Entra ID Tenant ID (Optional)",
+        "description": "Optional Microsoft Entra ID tenant GUID or domain for cross-tenant authentication (passed to az account get-access-token --tenant).",
+        "default": ""
+      },
+      {
+        "key": "defaultAgent",
+        "type": "string",
+        "title": "Default Hosted Agent",
+        "description": "Default Foundry hosted agent name for quick tests and ACP setup snippets.",
+        "default": ""
+      },
+      {
+        "key": "transportPreference",
+        "type": "string",
+        "title": "Transport Preference",
+        "description": "Select auto to prefer native ACP invocations_ws when advertised, or pin a specific Foundry protocol.",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "acp-ws",
+          "http-invocations",
+          "http-responses"
+        ]
+      },
+      {
+        "key": "capabilityPolicy",
+        "type": "string",
+        "title": "ACP Capability Policy",
+        "description": "remote-only (recommended) strips local fs/* and terminal/* capabilities so cloud agents stay inside their Foundry sandbox.",
+        "default": "remote-only",
+        "enum": [
+          "remote-only",
+          "scoped-local"
+        ]
+      },
+      {
+        "key": "sessionIdleTimeoutSeconds",
+        "type": "integer",
+        "title": "Session Idle Timeout (Seconds)",
+        "description": "Automatically rotate cached agent_session_id mappings after this idle window (default: 3600s).",
+        "default": 3600
+      }
+    ],
+    "commands": [
+      {
+        "id": "foundry-hosted-agents.refresh",
+        "title": "Microsoft Foundry: Refresh Hosted Agents"
+      },
+      {
+        "id": "foundry-hosted-agents.check-auth",
+        "title": "Microsoft Foundry: Check Entra ID Authentication"
+      },
+      {
+        "id": "foundry-hosted-agents.reset-sessions",
+        "title": "Microsoft Foundry: Reset Cached Sessions"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "foundry-status",
+        "text": "Foundry: Setup",
+        "icon": "cloud",
+        "tooltip": "Microsoft Foundry Hosted Agents status",
+        "command": "foundry-hosted-agents.refresh"
+      }
+    ],
+    "panels": [
+      {
+        "id": "foundry-hosted-agents",
+        "title": "Foundry Hosted Agents",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

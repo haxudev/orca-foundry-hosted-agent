@@ -1,0 +1,49 @@
+{
+  "name": "foundry-hosted-agents",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Unofficial community Orca plugin connecting to Microsoft Foundry Hosted Agents via native ACP (invocations_ws) and HTTP invocations/responses.",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "types": "orca plugin types .",
+    "typecheck": "tsc --noEmit",
+    "test:core": "node --test --test-timeout=60000 dist/test/*.test.mjs",
+    "test:orca": "orca plugin test .",
+    "test": "npm run build && npm run test:core && npm run test:orca",
+    "validate": "orca plugin validate . --json",
+    "check": "orca plugin check . --json",
+    "inspect": "orca plugin inspect . --json",
+    "typecheck:core": "tsc -p tsconfig.core.json --noEmit",
+    "verify": "npm run build && npm run typecheck:core && npm run types && npm run typecheck && npm run test:core && npm run test:orca && npm run validate && npm run check"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "ws": "^8.18.1"
+  },
+  "author": {
+    "name": "haxudev",
+    "url": "https://github.com/haxudev"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/haxudev/orca-foundry-hosted-agent.git"
+  },
+  "homepage": "https://github.com/haxudev/orca-foundry-hosted-agent#readme",
+  "bugs": {
+    "url": "https://github.com/haxudev/orca-foundry-hosted-agent/issues"
+  },
+  "keywords": [
+    "orca",
+    "orca-plugin",
+    "foundry",
+    "microsoft-foundry",
+    "acp",
+    "mcp",
+    "agents"
+  ]
+}
