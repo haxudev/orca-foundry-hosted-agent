@@ -129,6 +129,8 @@ Supported flags (unknown flags and invalid values are rejected with a non-zero e
 - `--policy <remote-only|scoped-local>`
 - `--session-id <id>` (Foundry `agent_session_id` for the first ACP session)
 - `--artifact-sync <on|off>` (default `on`; env `FOUNDRY_ARTIFACT_SYNC=off` disables)
+- `--orca-handoff <off|allowlist>` (default `off`; env `FOUNDRY_ORCA_HANDOFF`) — opt-in [Orca bot handoff](#orca-bot-handoff-opt-in)
+- `--handoff-allow <csv>` (env `FOUNDRY_HANDOFF_ALLOW`) — exact local bot names the remote agent may address; omitted or `*` means any non-self, unpaused local bot
 - `--check` (auth + agent discovery probe, prints JSON), `--version`, `--help`
 - `auth login [--force]` (alias `login`), `auth status`, `auth logout` — Entra ID sign-in delegated to Azure CLI for `https://ai.azure.com`; flags may come before or after the subcommand. `login` skips `az login` when already signed in unless `--force`; `logout` only explains `az logout`; tokens are never printed.
 - `--profile <value>` / `--acp` are accepted and ignored for ACP host-probe compatibility.
@@ -140,6 +142,52 @@ Behavior guarantees:
 - Closing stdin aborts in-flight work and exits; the bridge does not wait for a running prompt.
 - With `--transport auto`, a discovered agent that is missing or exposes no supported protocol is an error; only a failed discovery call (e.g. no list permission) falls back to `acp-ws`.
 - ACP session state is not replayed after the upstream WebSocket drops; start a new session.
+
+### Orca bot handoff (opt-in)
+
+A hosted agent runs in a cloud sandbox where the local `orca` CLI does not exist, and `remote-only` keeps it away from your shell and files. With `--orca-handoff allowlist` the bridge itself can still pass work from the remote agent to your **local** Orca bots, without loosening that boundary:
+
+```bash
+node dist/acp-bridge.mjs --endpoint <url> --agent contoso-agent \
+  --orca-handoff allowlist --handoff-allow "Engineering Bot,QA Bot"
+```
+
+1. **Discovery (read-only)**: on the first prompt of a session the bridge runs `orca bot list --json` and drops the bot running this chat (`self`), paused bots, bots on paired servers/computers and, when `--handoff-allow` is set, every bot not on that list (exact, case-sensitive names). Only each remaining bot's name and a one-line specialty (max 160 characters) are kept. If `orca` is missing or fails, a warning goes to stderr and the session continues without handoff.
+2. **Context**: when at least one bot is eligible, a delimited `<orca-handoff-context>` block listing those bots and the block format below is prepended to the outbound prompt (once per session; every turn for `http-responses`, which keeps no conversation state). It tells the agent to emit a block **only** when the user explicitly asks to hand off, delegate to, or message one of the listed bots. Bot names and specialties are therefore shared with the remote agent.
+3. **Execution**: after the turn ends, and after artifact sync has fetched any `bodyFile`, the bridge validates each block and runs `orca orchestration send|reply ... --json` locally. A receipt listing every delivered, refused, failed or skipped block is streamed to the chat as an agent message before the prompt result.
+
+The remote agent ends its reply with one fenced block per message:
+
+````markdown
+```orca-handoff
+{"to": "Engineering Bot", "type": "handoff", "subject": "Implement the login page", "bodyFile": "handoff-spec.txt", "chat": "new"}
+```
+````
+
+| Field | Rules |
+| --- | --- |
+| `action` | `send` (default) or `reply` |
+| `to` (send) | Exact name of an eligible local bot (`bot:` prefix optional); re-checked against a fresh `orca bot list --json` |
+| `type` (send) | `handoff` (default; the bot takes the work over) or `question` (the bot answers by mail). Nothing else |
+| `subject` (send) | Required, single line (line breaks collapse to spaces), max 200 characters, must not start with `-` |
+| `chat` (send) | Optional; only `new` (start a new chat on the bot). Omit for its Home Chat |
+| `id` (reply) | Orca message id, `^[A-Za-z0-9_.:-]{1,128}$`, not starting with `-` |
+| `body` / `bodyFile` | Exactly one. `body`: 1 byte to 256 KiB of text. `bodyFile`: relative path of a file the agent wrote in its workspace (max 256 KiB) |
+
+Equivalent commands (the body always travels through a private temp file that is deleted afterwards):
+
+```text
+orca orchestration send --to bot:<name> --type <handoff|question> --subject <subject> --body-file <tmp> [--chat new] --json
+orca orchestration reply --id <id> --body-file <tmp> --json
+```
+
+Security model:
+- **`remote-only` is preserved.** Handoff adds no ACP capability: `fs/*` and `terminal/*` stay stripped and denied, and the remote agent cannot run commands or read local files. It can only write text that the bridge interprets with a fixed schema.
+- **Allowlist only, local bots only.** Targets must be in the live `orca bot list --json` roster, not `self`, not paused, not on a paired server, and on `--handoff-allow` when given. `type` is limited to `handoff`/`question`; `chat` to `new`.
+- **No shell.** The Orca CLI is resolved from `ORCA_CLI_COMMAND`, else `orca` (`orca.exe` on Windows; `orca-ide` on Linux when it is on `PATH`, since a bare `orca` there is usually the GNOME screen reader) and run with an argv array, `shell: false` and timeouts (10 s for `bot list`, 20 s per send/reply). A Windows `.cmd`/`.bat` value is swapped for the native `.exe` beside it, or refused.
+- **`bodyFile` cannot read your files.** It must be a relative path (no absolute, drive, UNC, `~`, `:` or `..`), its real path (after symlinks) must be a regular file strictly inside the session `cwd`, and it must be a file the bridge synced from the remote workspace **in the same turn**. Handoff `bodyFile` therefore needs artifact sync (on by default); otherwise use `body`.
+- **Bounded.** At most 3 blocks per turn (the rest are reported as skipped); a per-session SHA-256 key of action, target, type, subject and body bytes suppresses duplicate sends (failed sends may be retried). Errors never fail the turn; they appear in the receipt and on stderr with tokens redacted.
+- **Trust.** A handoff lets the remote agent's text instruct a local bot that runs with your privileges, so a prompt-injected agent could try to misuse it. Keep the mode `off` unless you need it, allowlist only bots you would let that agent instruct, and read the receipts.
 
 ### Transport Routing
 
@@ -155,7 +203,7 @@ Behavior guarantees:
 
 ## Security & Trust Model
 
-- **Local-machine isolation by default**: Under `remote-only` (the default), `initialize` strips `clientCapabilities.fs` and `clientCapabilities.terminal`, and any server-initiated `fs/*` or `terminal/*` RPC request is rejected with JSON-RPC error `-32601`.
+- **Local-machine isolation by default**: Under `remote-only` (the default), `initialize` strips `clientCapabilities.fs` and `clientCapabilities.terminal`, and any server-initiated `fs/*` or `terminal/*` RPC request is rejected with JSON-RPC error `-32601`. The opt-in [Orca bot handoff](#orca-bot-handoff-opt-in) keeps this boundary: it only interprets validated `orca-handoff` blocks for allowlisted local bots.
 - **Endpoint validation**: Endpoints must be `https://` (plain `http://` only for loopback testing), without embedded credentials; query strings and fragments are stripped. The configured endpoint is trusted as the token audience's destination: the bearer token is sent to whatever endpoint **you** configure, so only configure hosts you trust. Per-call MCP endpoint overrides are restricted as described above, and `FOUNDRY_TOKEN_RESOURCE` is limited to a conservative `https://` URL character set.
 - **No stored credentials**: Tokens are fetched on demand via Azure CLI (`https://ai.azure.com`), cached solely in process memory with a pre-expiry refresh margin, and never written to disk or `storage:own`. HTTP proxies are not supported by the built-in WebSocket client.
 

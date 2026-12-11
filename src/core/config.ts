@@ -86,6 +86,50 @@ export function parseCapabilityPolicy(raw?: string): CapabilityPolicyMode {
   return 'remote-only'
 }
 
+export type OrcaHandoffMode = 'off' | 'allowlist'
+
+export interface OrcaHandoffConfig {
+  /** `off` (default) never injects bot context or executes `orca-handoff` blocks. */
+  mode: OrcaHandoffMode
+  /** Exact local bot names the remote agent may address; undefined means any non-self local bot. */
+  allow?: string[]
+}
+
+// Mirrors Orca's own bot-name rule: no backticks, quotes, backslashes, control or line/paragraph separators.
+const SAFE_BOT_NAME_RE = /^[^`'\\\p{Cc}\p{Zl}\p{Zp}]{1,128}$/u
+
+export function isSafeBotName(name: string): boolean {
+  return SAFE_BOT_NAME_RE.test(name) && name.trim() === name
+}
+
+export function parseOrcaHandoffMode(raw?: string): OrcaHandoffMode {
+  const value = raw?.trim().toLowerCase() ?? ''
+  if (value === '' || value === 'off') return 'off'
+  if (value === 'allowlist') return 'allowlist'
+  throw new Error(`Invalid Orca handoff mode "${raw}" (expected off|allowlist).`)
+}
+
+/** Parses a comma-separated bot allowlist; omitted, empty or `*` means "any non-self local bot". */
+export function parseHandoffAllow(raw?: string): string[] | undefined {
+  if (raw === undefined) return undefined
+  const names = [...new Set(raw.split(',').map((n) => n.trim()).filter(Boolean))]
+  if (names.length === 0 || (names.length === 1 && names[0] === '*')) return undefined
+  for (const name of names) {
+    if (name === '*') throw new Error('Handoff allowlist cannot mix "*" with bot names.')
+    if (!isSafeBotName(name)) throw new Error(`Invalid bot name in handoff allowlist: ${JSON.stringify(name)}`)
+  }
+  return names
+}
+
+export function resolveOrcaHandoffConfig(
+  env: Record<string, string | undefined> = process.env,
+  overrides: Partial<{ mode: string; allow: string }> = {}
+): OrcaHandoffConfig {
+  const mode = parseOrcaHandoffMode(overrides.mode ?? env.FOUNDRY_ORCA_HANDOFF)
+  const allow = parseHandoffAllow(overrides.allow ?? env.FOUNDRY_HANDOFF_ALLOW)
+  return allow ? { mode, allow } : { mode }
+}
+
 export function validateTokenResource(raw: string): string {
   let url: URL
   try {

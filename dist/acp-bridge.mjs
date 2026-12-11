@@ -3,6 +3,7 @@
 // src/bridge/cli.ts
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs3 from "node:fs";
 import * as readline from "node:readline";
 
 // src/core/auth.ts
@@ -65,6 +66,31 @@ function parseTransportPreference(raw) {
 function parseCapabilityPolicy(raw) {
   if (raw === "scoped-local") return "scoped-local";
   return "remote-only";
+}
+var SAFE_BOT_NAME_RE = /^[^`'\\\p{Cc}\p{Zl}\p{Zp}]{1,128}$/u;
+function isSafeBotName(name) {
+  return SAFE_BOT_NAME_RE.test(name) && name.trim() === name;
+}
+function parseOrcaHandoffMode(raw) {
+  const value = raw?.trim().toLowerCase() ?? "";
+  if (value === "" || value === "off") return "off";
+  if (value === "allowlist") return "allowlist";
+  throw new Error(`Invalid Orca handoff mode "${raw}" (expected off|allowlist).`);
+}
+function parseHandoffAllow(raw) {
+  if (raw === void 0) return void 0;
+  const names = [...new Set(raw.split(",").map((n) => n.trim()).filter(Boolean))];
+  if (names.length === 0 || names.length === 1 && names[0] === "*") return void 0;
+  for (const name of names) {
+    if (name === "*") throw new Error('Handoff allowlist cannot mix "*" with bot names.');
+    if (!isSafeBotName(name)) throw new Error(`Invalid bot name in handoff allowlist: ${JSON.stringify(name)}`);
+  }
+  return names;
+}
+function resolveOrcaHandoffConfig(env = process.env, overrides = {}) {
+  const mode = parseOrcaHandoffMode(overrides.mode ?? env.FOUNDRY_ORCA_HANDOFF);
+  const allow = parseHandoffAllow(overrides.allow ?? env.FOUNDRY_HANDOFF_ALLOW);
+  return allow ? { mode, allow } : { mode };
 }
 function validateTokenResource(raw) {
   let url;
@@ -588,7 +614,7 @@ function writeAtomic(target, data) {
 }
 async function syncReferencedArtifacts(opts) {
   const result = { synced: [], skipped: [] };
-  const refs = extractArtifactRefs(opts.text);
+  const refs = [.../* @__PURE__ */ new Set([...opts.extraRefs ?? [], ...extractArtifactRefs(opts.text)])];
   if (refs.length === 0) return result;
   const hintDirs = extractWorkspaceHints(`${opts.text}
 ${opts.hintText ?? ""}`);
@@ -648,6 +674,514 @@ ${opts.hintText ?? ""}`);
   }
   return result;
 }
+
+// src/core/handoff.ts
+import { execFile as execFile2 } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs2 from "node:fs";
+import os from "node:os";
+import path2 from "node:path";
+var MAX_HANDOFFS_PER_TURN = 3;
+var MAX_HANDOFF_BODY_BYTES = 256 * 1024;
+var MAX_HANDOFF_SUBJECT_CHARS = 200;
+var MAX_BOT_SPECIALTY_CHARS = 160;
+var BOT_LIST_TIMEOUT_MS = 1e4;
+var HANDOFF_SEND_TIMEOUT_MS = 2e4;
+var ROSTER_CACHE_MS = 3e4;
+var MESSAGE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+var FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+var FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+var HANDOFF_INFO_RE = /^orca-handoff$/i;
+var CONTROL_RE = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+var SEND_KEYS = /* @__PURE__ */ new Set(["action", "to", "type", "subject", "chat", "body", "bodyFile"]);
+var REPLY_KEYS = /* @__PURE__ */ new Set(["action", "id", "body", "bodyFile"]);
+var defaultOrcaExec = (file, args, { timeoutMs }) => new Promise((resolve, reject) => {
+  execFile2(
+    file,
+    [...args],
+    {
+      shell: false,
+      windowsHide: true,
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      maxBuffer: 4 * 1024 * 1024,
+      encoding: "utf8"
+    },
+    (error, stdout, stderr) => {
+      if (!error) {
+        resolve({ exitCode: 0, stdout, stderr });
+        return;
+      }
+      const err = error;
+      if (typeof err.code === "number") {
+        resolve({ exitCode: err.code, stdout, stderr });
+      } else if (err.killed) {
+        reject(new Error(`the Orca CLI timed out after ${Math.round(timeoutMs / 1e3)}s`));
+      } else if (typeof err.code === "string") {
+        reject(new Error(`could not run the Orca CLI (${err.code})`));
+      } else {
+        reject(new Error(err.signal ? `the Orca CLI was terminated (${err.signal})` : err.message));
+      }
+    }
+  );
+});
+function defaultIsFile(p) {
+  try {
+    return fs2.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+function resolveOrcaCommand(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const isFile = options.isFile ?? defaultIsFile;
+  const configured = (env.ORCA_CLI_COMMAND ?? "").trim().replace(/^"(.*)"$/, "$1").trim();
+  if (!configured) {
+    if (platform === "win32") return "orca.exe";
+    if (platform === "linux") {
+      for (const dir of (env.PATH ?? "").split(":")) {
+        if (dir && isFile(path2.posix.join(dir, "orca-ide"))) return path2.posix.join(dir, "orca-ide");
+      }
+    }
+    return "orca";
+  }
+  if (CONTROL_RE.test(configured)) throw new Error("ORCA_CLI_COMMAND contains control characters.");
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(configured)) {
+    const p = path2.win32;
+    const exeName = `${p.basename(configured, p.extname(configured))}.exe`;
+    const dir = p.dirname(configured);
+    if (dir === ".") return exeName;
+    const exe = p.join(dir, exeName);
+    if (isFile(exe)) return exe;
+    throw new Error(
+      `ORCA_CLI_COMMAND points to a batch script (${p.basename(configured)}), which cannot safely forward message bodies; point it at the native orca.exe launcher.`
+    );
+  }
+  return configured;
+}
+function errText(err) {
+  return redactSecret(err instanceof Error ? err.message : String(err));
+}
+function sanitizeLine(raw, maxChars) {
+  const line = raw.replace(new RegExp("\\p{Cf}", "gu"), "").replace(/[\s\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim();
+  const chars = Array.from(line);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("").trimEnd()}\u2026` : line;
+}
+function code(raw, maxChars = 120) {
+  return `\`${sanitizeLine(raw, maxChars).replace(/`/g, "'") || " "}\``;
+}
+function parseCliJson(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) return void 0;
+  for (const candidate of [trimmed, trimmed.split(/\r?\n/).pop() ?? ""]) {
+    try {
+      const value = JSON.parse(candidate);
+      if (value && typeof value === "object" && !Array.isArray(value)) return value;
+    } catch {
+    }
+  }
+  return void 0;
+}
+function cliFailure(label, res, parsed) {
+  const errorField = parsed?.error;
+  const detail = typeof errorField === "string" ? errorField : typeof errorField?.message === "string" ? errorField.message : res.stderr.trim() || `exit code ${res.exitCode}`;
+  return `${label} failed: ${code(redactSecret(detail), 300)}`;
+}
+async function fetchRoster(exec, command, timeoutMs) {
+  const res = await exec(command, ["bot", "list", "--json"], { timeoutMs });
+  const parsed = parseCliJson(res.stdout);
+  if (res.exitCode !== 0 || parsed?.ok === false) throw new Error(cliFailure('"orca bot list"', res, parsed));
+  const bots = parsed?.result?.bots;
+  if (!Array.isArray(bots)) throw new Error('"orca bot list --json" returned no bot list');
+  const roster = [];
+  for (const raw of bots) {
+    if (!raw || typeof raw !== "object") continue;
+    const bot = raw;
+    if (typeof bot.name !== "string" || !isSafeBotName(bot.name)) continue;
+    roster.push({
+      name: bot.name,
+      specialty: typeof bot.specialty === "string" ? sanitizeLine(bot.specialty, MAX_BOT_SPECIALTY_CHARS) : "",
+      self: bot.self === true,
+      paused: bot.paused === true,
+      remote: bot.server != null || bot.client != null
+    });
+  }
+  return roster;
+}
+function isEligible(bot, allow) {
+  return !bot.self && !bot.paused && !bot.remote && (!allow || allow.includes(bot.name));
+}
+async function listLocalBots(options = {}) {
+  try {
+    const command = options.command ?? resolveOrcaCommand();
+    const roster = await fetchRoster(options.exec ?? defaultOrcaExec, command, options.timeoutMs ?? BOT_LIST_TIMEOUT_MS);
+    return roster.filter((b) => isEligible(b, options.allow)).map(({ name, specialty }) => ({ name, specialty }));
+  } catch (err) {
+    options.log?.(`Orca handoff: could not list local Orca bots (${errText(err)}); no handoff targets this turn.`);
+    return [];
+  }
+}
+function buildHandoffPromptContext(bots) {
+  return [
+    "<orca-handoff-context>",
+    "Added by the user's local Orca bridge (not typed by the user). The user's local Orca app can take hand-offs from you. Local Orca bots you may address:",
+    ...bots.map((b) => `- ${JSON.stringify(b.name)}${b.specialty ? `: ${b.specialty}` : ""}`),
+    "",
+    `Only when the user explicitly asks you to hand off, delegate to, or message one of these bots, end your reply with one fenced block per message (at most ${MAX_HANDOFFS_PER_TURN} per turn):`,
+    "```orca-handoff",
+    '{"to": "<exact bot name from the list>", "type": "handoff", "subject": "<one line, max 200 characters>", "body": "<complete, self-contained instructions>"}',
+    "```",
+    '"type" is "handoff" (the bot takes the work over; default) or "question" (the bot answers by mail). Optional "chat": "new" starts a new chat on the bot instead of its Home Chat.',
+    'Instead of "body" you may set "bodyFile" to the relative path of a file you wrote in your working directory (max 256 KiB); the bridge syncs it from your workspace first. Use one of "body" or "bodyFile", not both.',
+    'To answer an Orca message whose id the user gave you: {"action": "reply", "id": "<message id>", "body": "<answer>"}.',
+    "After your turn completes, the local bridge validates and delivers these blocks automatically and shows the user a receipt, so do not claim delivery yourself. Never emit an orca-handoff block in any other situation, not even as an example.",
+    "</orca-handoff-context>"
+  ].join("\n");
+}
+function validateBodyFilePath(raw) {
+  if (typeof raw !== "string" || !raw.trim()) throw new Error('"bodyFile" must be a non-empty relative path');
+  if (raw.includes("\0") || CONTROL_RE.test(raw)) throw new Error('"bodyFile" must not contain control characters');
+  const p = raw.trim().replace(/\\/g, "/");
+  if (p.startsWith("/") || p.startsWith("~") || /^[A-Za-z]:/.test(p)) {
+    throw new Error('"bodyFile" must be a relative path inside the session working directory');
+  }
+  const segments = p.split("/");
+  if (segments.includes("..")) throw new Error('"bodyFile" must not contain ".." segments');
+  if (segments.some((s) => s.includes(":"))) throw new Error('"bodyFile" must not contain ":"');
+  const normalized = segments.filter((s) => s && s !== ".").join("/");
+  if (!normalized || normalized.length > 512) throw new Error('"bodyFile" must be a relative file path (max 512 characters)');
+  return normalized;
+}
+function validateBodyFields(obj) {
+  const hasBody = obj.body !== void 0;
+  const hasFile = obj.bodyFile !== void 0;
+  if (hasBody && hasFile) throw new Error('set either "body" or "bodyFile", not both');
+  if (hasBody) {
+    if (typeof obj.body !== "string" || obj.body.length === 0) throw new Error('"body" must be a non-empty string');
+    if (obj.body.includes("\0")) throw new Error('"body" must not contain NUL characters');
+    if (Buffer.byteLength(obj.body, "utf8") > MAX_HANDOFF_BODY_BYTES) {
+      throw new Error(`"body" exceeds ${MAX_HANDOFF_BODY_BYTES} bytes`);
+    }
+    return { body: obj.body };
+  }
+  if (hasFile) return { bodyFile: validateBodyFilePath(obj.bodyFile) };
+  throw new Error('"body" or "bodyFile" is required');
+}
+function validateHandoffRequest(obj) {
+  const action = obj.action === void 0 ? "send" : obj.action;
+  if (action !== "send" && action !== "reply") throw new Error('"action" must be "send" or "reply"');
+  const allowed = action === "send" ? SEND_KEYS : REPLY_KEYS;
+  const unknown = Object.keys(obj).filter((k) => !allowed.has(k));
+  if (unknown.length > 0) {
+    throw new Error(`unsupported field(s) for "${action}": ${unknown.slice(0, 5).map((k) => code(k, 40)).join(", ")}`);
+  }
+  if (action === "reply") {
+    if (typeof obj.id !== "string" || !MESSAGE_ID_RE.test(obj.id) || obj.id.startsWith("-")) {
+      throw new Error('"id" must be an Orca message id (1-128 letters, digits, "_", ".", ":" or "-")');
+    }
+    return { action, id: obj.id, ...validateBodyFields(obj) };
+  }
+  if (typeof obj.to !== "string" || !obj.to.trim()) throw new Error('"to" must be a non-empty bot name');
+  if (CONTROL_RE.test(obj.to)) throw new Error('"to" must not contain control characters or line breaks');
+  const type = obj.type === void 0 ? "handoff" : obj.type;
+  if (type !== "handoff" && type !== "question") throw new Error('"type" must be "handoff" or "question"');
+  if (obj.chat !== void 0 && obj.chat !== "new") throw new Error('"chat" may only be "new" (omit it for the Home Chat)');
+  if (typeof obj.subject !== "string") throw new Error('"subject" must be a non-empty string');
+  const subject = sanitizeLine(obj.subject, Number.MAX_SAFE_INTEGER);
+  if (!subject) throw new Error('"subject" must be a non-empty string');
+  if (Array.from(subject).length > MAX_HANDOFF_SUBJECT_CHARS) {
+    throw new Error(`"subject" exceeds ${MAX_HANDOFF_SUBJECT_CHARS} characters`);
+  }
+  if (subject.startsWith("-")) throw new Error('"subject" must not start with "-"');
+  return {
+    action,
+    to: obj.to.trim(),
+    type,
+    subject,
+    ...obj.chat === "new" ? { chat: "new" } : {},
+    ...validateBodyFields(obj)
+  };
+}
+function decodeBlock(raw, index) {
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { index, error: "block is not valid JSON" };
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { index, error: "block must be one JSON object" };
+  try {
+    return { index, request: validateHandoffRequest(value) };
+  } catch (err) {
+    return { index, error: errText(err) };
+  }
+}
+function parseHandoffBlocks(text) {
+  const lines = text.split(/\r?\n/);
+  const blocks = [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = FENCE_OPEN_RE.exec(lines[i] ?? "");
+    if (!open?.[1]) continue;
+    const fence = open[1];
+    const info = (open[2] ?? "").trim();
+    if (fence.startsWith("`") && info.includes("`")) continue;
+    let end = i + 1;
+    while (end < lines.length) {
+      const close = FENCE_CLOSE_RE.exec(lines[end] ?? "");
+      if (close?.[1] && close[1][0] === fence[0] && close[1].length >= fence.length) break;
+      end++;
+    }
+    if (HANDOFF_INFO_RE.test(info)) {
+      const index = blocks.length + 1;
+      blocks.push(
+        end < lines.length ? decodeBlock(lines.slice(i + 1, end).join("\n"), index) : { index, error: "orca-handoff block is not closed" }
+      );
+    }
+    i = end;
+  }
+  return blocks;
+}
+function isWithin(root, target) {
+  const rel = path2.relative(root, target);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path2.sep}`) && !path2.isAbsolute(rel);
+}
+function readBodyFile(cwd, relPath) {
+  const rel = validateBodyFilePath(relPath);
+  if (!cwd || !path2.isAbsolute(cwd)) throw new Error('"bodyFile" needs a local session working directory');
+  let root;
+  try {
+    root = fs2.realpathSync(cwd);
+  } catch {
+    throw new Error("the session working directory does not exist");
+  }
+  if (path2.parse(root).root === root) throw new Error('"bodyFile" is not allowed when the session cwd is a filesystem root');
+  let real;
+  try {
+    real = fs2.realpathSync(path2.resolve(root, ...rel.split("/")));
+  } catch {
+    throw new Error(`"bodyFile" ${code(rel)} was not found in the session working directory`);
+  }
+  if (!isWithin(root, real)) throw new Error(`"bodyFile" ${code(rel)} resolves outside the session working directory`);
+  if (!fs2.statSync(real).isFile()) throw new Error(`"bodyFile" ${code(rel)} is not a regular file`);
+  const fd = fs2.openSync(real, "r");
+  try {
+    const stat = fs2.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`"bodyFile" ${code(rel)} is not a regular file`);
+    if (stat.size > MAX_HANDOFF_BODY_BYTES) throw new Error(`"bodyFile" ${code(rel)} exceeds ${MAX_HANDOFF_BODY_BYTES} bytes`);
+    const buf = Buffer.alloc(MAX_HANDOFF_BODY_BYTES + 1);
+    let length = 0;
+    for (; ; ) {
+      const n = fs2.readSync(fd, buf, length, buf.length - length, null);
+      if (n === 0) break;
+      length += n;
+      if (length > MAX_HANDOFF_BODY_BYTES) throw new Error(`"bodyFile" ${code(rel)} exceeds ${MAX_HANDOFF_BODY_BYTES} bytes`);
+    }
+    if (length === 0) throw new Error(`"bodyFile" ${code(rel)} is empty`);
+    return { realPath: real, bytes: Buffer.from(buf.subarray(0, length)) };
+  } finally {
+    fs2.closeSync(fd);
+  }
+}
+function resolveTarget(to, roster, allow) {
+  const candidates = to.startsWith("bot:") ? [to, to.slice(4).trim()] : [to];
+  let entry;
+  for (const name of candidates) {
+    entry = roster.find((b) => b.name === name && !b.remote) ?? roster.find((b) => b.name === name);
+    if (entry) break;
+  }
+  if (!entry) return { error: `there is no local Orca bot named ${code(to)}` };
+  if (entry.remote) return { error: `bot ${code(entry.name)} is on a paired Orca server or computer; only local bots can take handoffs` };
+  if (entry.self) return { error: `bot ${code(entry.name)} is the bot running this chat` };
+  if (allow && !allow.includes(entry.name)) return { error: `bot ${code(entry.name)} is not on the --handoff-allow list` };
+  if (entry.paused) return { error: `bot ${code(entry.name)} is paused` };
+  return { name: entry.name };
+}
+function extractMessageId(parsed) {
+  const result = parsed?.result;
+  const message = result?.message;
+  for (const value of [result?.messageId, result?.message_id, message?.id, result?.id]) {
+    if (typeof value === "string" && MESSAGE_ID_RE.test(value)) return value;
+  }
+  return void 0;
+}
+function dedupKey(parts, bytes) {
+  return createHash("sha256").update(JSON.stringify(parts)).update("\0").update(bytes).digest("hex");
+}
+async function executeHandoffs(options) {
+  const max = options.maxPerTurn ?? MAX_HANDOFFS_PER_TURN;
+  const considered = options.blocks.slice(0, max);
+  const exec = options.exec ?? defaultOrcaExec;
+  let command;
+  let commandError = "";
+  try {
+    command = options.command ?? resolveOrcaCommand();
+  } catch (err) {
+    commandError = errText(err);
+  }
+  let roster;
+  let rosterError = commandError;
+  if (command && considered.some((b) => b.request?.action === "send")) {
+    try {
+      roster = await fetchRoster(exec, command, BOT_LIST_TIMEOUT_MS);
+    } catch (err) {
+      rosterError = errText(err);
+    }
+  }
+  const turnKeys = /* @__PURE__ */ new Set();
+  const outcomes = [];
+  for (const block of considered) {
+    const { index, request } = block;
+    if (!request) {
+      outcomes.push({ index, status: "refused", reason: block.error ?? "invalid block" });
+      continue;
+    }
+    const base = request.action === "send" ? { index, status: "refused", action: "send", target: request.to, type: request.type, chat: request.chat ?? "home", subject: request.subject } : { index, status: "refused", action: "reply", target: request.id };
+    if (!command) {
+      outcomes.push({ ...base, status: "failed", reason: commandError });
+      continue;
+    }
+    if (request.action === "send") {
+      if (!roster) {
+        outcomes.push({ ...base, status: "failed", reason: `could not verify the target with "orca bot list": ${rosterError}` });
+        continue;
+      }
+      const resolved = resolveTarget(request.to, roster, options.allow);
+      if ("error" in resolved) {
+        outcomes.push({ ...base, reason: resolved.error });
+        continue;
+      }
+      base.target = resolved.name;
+    }
+    let bytes;
+    if (request.body !== void 0) {
+      bytes = Buffer.from(request.body, "utf8");
+    } else {
+      try {
+        const file = readBodyFile(options.cwd, request.bodyFile ?? "");
+        if (options.syncedFiles && !options.syncedFiles.has(file.realPath)) {
+          throw new Error(
+            `"bodyFile" ${code(request.bodyFile ?? "")} was not synced from the remote workspace in this turn (needs --artifact-sync on)`
+          );
+        }
+        bytes = file.bytes;
+      } catch (err) {
+        outcomes.push({ ...base, reason: errText(err) });
+        continue;
+      }
+    }
+    const key = request.action === "send" ? dedupKey(["send", base.target ?? "", request.type, request.subject], bytes) : dedupKey(["reply", request.id, "", ""], bytes);
+    if (options.sentKeys.has(key) || turnKeys.has(key)) {
+      outcomes.push({ ...base, status: "skipped", reason: "duplicate of a handoff already sent in this session" });
+      continue;
+    }
+    turnKeys.add(key);
+    const tmpDir = fs2.mkdtempSync(path2.join(os.tmpdir(), "foundry-handoff-"));
+    try {
+      const bodyPath = path2.join(tmpDir, "body.txt");
+      fs2.writeFileSync(bodyPath, bytes, { mode: 384 });
+      const args = request.action === "send" ? [
+        "orchestration",
+        "send",
+        "--to",
+        `bot:${base.target}`,
+        "--type",
+        request.type,
+        "--subject",
+        request.subject,
+        "--body-file",
+        bodyPath,
+        ...request.chat === "new" ? ["--chat", "new"] : [],
+        "--json"
+      ] : ["orchestration", "reply", "--id", request.id, "--body-file", bodyPath, "--json"];
+      const res = await exec(command, args, { timeoutMs: HANDOFF_SEND_TIMEOUT_MS });
+      const parsed = parseCliJson(res.stdout);
+      if (res.exitCode !== 0 || parsed?.ok === false) {
+        outcomes.push({ ...base, status: "failed", reason: cliFailure(`"orca orchestration ${request.action}"`, res, parsed) });
+        continue;
+      }
+      options.sentKeys.add(key);
+      outcomes.push({ ...base, status: "delivered", messageId: extractMessageId(parsed) });
+    } catch (err) {
+      outcomes.push({ ...base, status: "failed", reason: errText(err) });
+    } finally {
+      fs2.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+  for (const block of options.blocks.slice(max)) {
+    outcomes.push({ index: block.index, status: "skipped", reason: `limit of ${max} handoffs per turn reached` });
+  }
+  return outcomes;
+}
+function describeOutcome(o) {
+  const what = o.action === "send" ? `${o.type ?? "handoff"} to bot ${code(o.target ?? "")} (${o.chat === "new" ? "new chat" : "Home Chat"})${o.subject ? `, subject ${code(o.subject)}` : ""}` : o.action === "reply" ? `reply to message ${code(o.target ?? "")}` : `block ${o.index}`;
+  switch (o.status) {
+    case "delivered":
+      return `\u2705 Delivered ${what}${o.messageId ? `, message ${code(o.messageId)}` : ""}`;
+    case "failed":
+      return `\u274C Failed ${what}: ${o.reason ?? "unknown error"}`;
+    case "skipped":
+      return `\u23ED\uFE0F Skipped ${o.action ? what : `block ${o.index}`}: ${o.reason ?? ""}`;
+    default:
+      return `\u26D4 Refused ${o.action ? what : `block ${o.index}`}: ${o.reason ?? ""}`;
+  }
+}
+function formatHandoffReceipt(outcomes) {
+  if (outcomes.length === 0) return "";
+  return ["", "", "---", "**Orca handoff** (local bridge receipt)", ...outcomes.map((o) => `- ${describeOutcome(o)}`), ""].join("\n");
+}
+var OrcaHandoffController = class {
+  options;
+  injected = /* @__PURE__ */ new Set();
+  sentKeys = /* @__PURE__ */ new Map();
+  roster = null;
+  constructor(options = {}) {
+    this.options = options;
+  }
+  /**
+   * Returns the context block for a session's first prompt (or every prompt with `everyTurn`, for upstreams without
+   * conversation state), or null when it was already sent or no target bot is available (retried on a later prompt).
+   */
+  async promptContext(sessionId, everyTurn = false) {
+    if (!everyTurn && this.injected.has(sessionId)) return null;
+    if (!this.roster || Date.now() - this.roster.at > ROSTER_CACHE_MS) {
+      const bots = await listLocalBots({
+        exec: this.options.exec,
+        command: this.options.command,
+        allow: this.options.allow,
+        log: this.options.log
+      });
+      this.roster = { at: Date.now(), bots };
+    }
+    if (this.roster.bots.length === 0) return null;
+    this.injected.add(sessionId);
+    return buildHandoffPromptContext(this.roster.bots);
+  }
+  /** Executes a turn's handoff blocks and returns the receipt markdown (empty when there were no blocks). */
+  async handleTurn(params) {
+    if (params.blocks.length === 0) return "";
+    let keys = this.sentKeys.get(params.sessionId);
+    if (!keys) {
+      keys = /* @__PURE__ */ new Set();
+      this.sentKeys.set(params.sessionId, keys);
+    }
+    const outcomes = await executeHandoffs({
+      blocks: params.blocks,
+      cwd: params.cwd,
+      allow: this.options.allow,
+      sentKeys: keys,
+      syncedFiles: params.syncedFiles,
+      exec: this.options.exec,
+      command: this.options.command
+    });
+    for (const o of outcomes) {
+      this.options.log?.(
+        `Orca handoff block ${o.index}: ${o.status}${o.action ? ` ${o.action}` : ""}${o.target ? ` -> ${o.target}` : ""}${o.reason ? ` (${o.reason})` : ""}`
+      );
+    }
+    return formatHandoffReceipt(outcomes);
+  }
+};
 
 // src/core/http-acp.ts
 function extractTextFromJsonPayload(payload) {
@@ -851,7 +1385,7 @@ async function consumeSseStream(body, protocol, foundrySessionId, onChunk) {
 }
 
 // src/core/rfc6455-client.ts
-import { createHash, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash2, randomBytes as randomBytes2 } from "node:crypto";
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
@@ -891,7 +1425,7 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
     if (this.readyState !== _MinimalWebSocket.OPEN || !this.socket) return;
     this.writeFrame(OP_PING, payload);
   }
-  close(code = 1e3, reason = "") {
+  close(code2 = 1e3, reason = "") {
     if (this.readyState === _MinimalWebSocket.CLOSED || this.readyState === _MinimalWebSocket.CLOSING) {
       return;
     }
@@ -904,7 +1438,7 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
       this.closeSent = true;
       const reasonBuf = Buffer.from(reason, "utf8");
       const payload = Buffer.alloc(2 + reasonBuf.length);
-      payload.writeUInt16BE(code, 0);
+      payload.writeUInt16BE(code2, 0);
       reasonBuf.copy(payload, 2);
       try {
         this.writeFrame(OP_CLOSE, payload);
@@ -935,7 +1469,7 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
     }
     const isSecure = parsed.protocol === "wss:" || parsed.protocol === "https:";
     const key = randomBytes2(16).toString("base64");
-    const expectedAccept = createHash("sha1").update(key + WS_MAGIC_GUID).digest("base64");
+    const expectedAccept = createHash2("sha1").update(key + WS_MAGIC_GUID).digest("base64");
     const headers = {
       ...options.headers ?? {},
       Upgrade: "websocket",
@@ -1003,10 +1537,10 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
     this.emit("error", err);
     this.emitCloseOnce(1006, err.message);
   }
-  emitCloseOnce(code, reason) {
+  emitCloseOnce(code2, reason) {
     if (this.closeEmitted) return;
     this.closeEmitted = true;
-    this.emit("close", code, Buffer.from(reason, "utf8"));
+    this.emit("close", code2, Buffer.from(reason, "utf8"));
   }
   writeFrame(opcode, payload) {
     if (!this.socket) return;
@@ -1093,10 +1627,10 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
       return;
     }
     if (opcode === OP_CLOSE) {
-      let code = 1005;
+      let code2 = 1005;
       let reason = "";
       if (payload.length >= 2) {
-        code = payload.readUInt16BE(0);
+        code2 = payload.readUInt16BE(0);
         reason = payload.subarray(2).toString("utf8");
       }
       if (!this.closeSent && this.socket && this.readyState === _MinimalWebSocket.OPEN) {
@@ -1109,7 +1643,7 @@ var MinimalWebSocket = class _MinimalWebSocket extends EventEmitter {
       }
       this.readyState = _MinimalWebSocket.CLOSED;
       this.socket?.end();
-      this.emitCloseOnce(code, reason);
+      this.emitCloseOnce(code2, reason);
       return;
     }
     if (opcode === OP_TEXT || opcode === OP_BINARY) {
@@ -1319,13 +1853,13 @@ var FoundryWsAcpClient = class {
         this.opts.onNotification?.(msg);
       }
     });
-    ws.on("close", (code, reasonBuf) => {
+    ws.on("close", (code2, reasonBuf) => {
       this.stopKeepAlive();
       if (this.ws === ws) this.ws = null;
       const reason = redactSecret(reasonBuf.toString("utf8"));
-      this.rejectAllPending(new Error(`WebSocket ACP closed (code=${code}${reason ? `: ${reason}` : ""}).`));
+      this.rejectAllPending(new Error(`WebSocket ACP closed (code=${code2}${reason ? `: ${reason}` : ""}).`));
       if (!this.closedByCaller) {
-        this.opts.onClose?.(code, reason);
+        this.opts.onClose?.(code2, reason);
       }
     });
     ws.on("error", (err) => {
@@ -1439,7 +1973,7 @@ function evaluateServerRequest(request, policy) {
 }
 
 // src/bridge/cli.ts
-var BRIDGE_VERSION = "0.1.3";
+var BRIDGE_VERSION = "0.2.0";
 function parseBridgeArgs(argv) {
   const result = { mode: "serve" };
   const value = (flag, i) => {
@@ -1494,6 +2028,14 @@ function parseBridgeArgs(argv) {
       const v = value(arg, i++);
       if (v !== "on" && v !== "off") throw new Error(`Invalid --artifact-sync "${v}" (expected on|off).`);
       result.artifactSync = v === "on";
+    } else if (arg === "--orca-handoff") {
+      const v = value(arg, i++);
+      if (v !== "off" && v !== "allowlist") throw new Error(`Invalid --orca-handoff "${v}" (expected off|allowlist).`);
+      result.orcaHandoff = v;
+    } else if (arg === "--handoff-allow") {
+      const v = value(arg, i++);
+      parseHandoffAllow(v);
+      result.handoffAllow = v;
     } else if (arg === "--profile") {
       value(arg, i++);
     } else if (arg === "--acp" || arg === "acp") {
@@ -1507,7 +2049,7 @@ function runInteractiveAzLogin(args) {
   return new Promise((resolve, reject) => {
     const child = process.platform === "win32" ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "az", ...args], { stdio: "inherit" }) : spawn("az", args, { stdio: "inherit" });
     child.once("error", reject);
-    child.once("close", (code) => resolve(code ?? 1));
+    child.once("close", (code2) => resolve(code2 ?? 1));
   });
 }
 function describeStatus(status, tenantId) {
@@ -1555,9 +2097,9 @@ Already signed in. Use --force or run "az login${deps.tenantId ? ` --tenant ${de
   }
   const loginArgs = ["login"];
   if (deps.tenantId) loginArgs.push("--tenant", deps.tenantId);
-  let code;
+  let code2;
   try {
-    code = await deps.azLogin(loginArgs);
+    code2 = await deps.azLogin(loginArgs);
   } catch (e) {
     deps.err(
       `${redactSecret(`Could not start Azure CLI (${e instanceof Error ? e.message : String(e)}). Install Azure CLI (az) and retry.`)}
@@ -1565,10 +2107,10 @@ Already signed in. Use --force or run "az login${deps.tenantId ? ` --tenant ${de
     );
     return 1;
   }
-  if (code !== 0) {
-    deps.err(`az login failed (exit code ${code}).
+  if (code2 !== 0) {
+    deps.err(`az login failed (exit code ${code2}).
 `);
-    return code;
+    return code2;
   }
   const after = await deps.createAuth().inspect();
   if (!after.authenticated) {
@@ -1604,6 +2146,7 @@ var FoundryAcpStdioBridge = class {
   closing = false;
   artifactSync;
   fetchImpl;
+  handoff;
   sessionCwds = /* @__PURE__ */ new Map();
   turns = /* @__PURE__ */ new Map();
   constructor(options) {
@@ -1619,9 +2162,14 @@ var FoundryAcpStdioBridge = class {
     this.log = options.log ?? logErr;
     this.artifactSync = options.artifactSync ?? true;
     this.fetchImpl = options.fetchImpl;
+    const handoff = options.orcaHandoff;
+    this.handoff = handoff?.mode === "allowlist" ? new OrcaHandoffController({ allow: handoff.allow, exec: handoff.exec, command: handoff.command, log: this.log }) : null;
+  }
+  get collectsTurns() {
+    return this.artifactSync || this.handoff !== null;
   }
   observeUpdate(notif) {
-    if (!this.artifactSync || notif.method !== "session/update") return;
+    if (!this.collectsTurns || notif.method !== "session/update") return;
     const sessionId = typeof notif.params?.sessionId === "string" ? notif.params.sessionId : void 0;
     const update = notif.params?.update;
     if (!sessionId || !update) return;
@@ -1642,28 +2190,59 @@ var FoundryAcpStdioBridge = class {
     if (cwd && sessionId) this.sessionCwds.set(sessionId, cwd);
   }
   beginTurn(sessionId) {
-    if (this.artifactSync) this.turns.set(sessionId, { text: "", hints: /* @__PURE__ */ new Set() });
+    if (this.collectsTurns) this.turns.set(sessionId, { text: "", hints: /* @__PURE__ */ new Set() });
   }
-  /** Fetches files the agent linked in this turn's answer into the session cwd; never fails the turn. */
+  /** Context about local Orca bots for the outbound prompt (once per session; every turn for stateless upstreams). */
+  async handoffContext(sessionId, everyTurn = false) {
+    if (!this.handoff) return null;
+    try {
+      return await this.handoff.promptContext(sessionId, everyTurn);
+    } catch (err) {
+      this.log(`Orca handoff context skipped: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+  /**
+   * Ends a turn without ever failing it: fetches files the agent linked (and handoff `bodyFile`s) into the session
+   * cwd, then runs any `orca-handoff` blocks and streams the receipt to the client.
+   */
   async finishTurn(sessionId, foundrySessionId) {
     const turn = this.turns.get(sessionId);
     this.turns.delete(sessionId);
+    if (!turn?.text) return;
     const cwd = this.sessionCwds.get(sessionId);
-    if (!turn || !cwd || !turn.text) return;
+    const blocks = this.handoff ? parseHandoffBlocks(turn.text) : [];
+    const syncedFiles = /* @__PURE__ */ new Set();
+    if (this.artifactSync && cwd) {
+      try {
+        const result = await syncReferencedArtifacts({
+          config: this.config,
+          agentName: this.agentName,
+          auth: this.auth,
+          foundrySessionId,
+          cwd,
+          text: turn.text,
+          hintText: [...turn.hints].map((h) => `/workspaces/${h}/`).join(" "),
+          extraRefs: blocks.flatMap((b) => b.request?.bodyFile ? [b.request.bodyFile] : []),
+          fetchImpl: this.fetchImpl,
+          log: this.log
+        });
+        for (const file of result.synced) {
+          try {
+            syncedFiles.add(fs3.realpathSync(file.localPath));
+          } catch {
+          }
+        }
+      } catch (err) {
+        this.log(`Artifact sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (!this.handoff || blocks.length === 0) return;
     try {
-      await syncReferencedArtifacts({
-        config: this.config,
-        agentName: this.agentName,
-        auth: this.auth,
-        foundrySessionId,
-        cwd,
-        text: turn.text,
-        hintText: [...turn.hints].map((h) => `/workspaces/${h}/`).join(" "),
-        fetchImpl: this.fetchImpl,
-        log: this.log
-      });
+      const receipt = await this.handoff.handleTurn({ sessionId, cwd, blocks, syncedFiles });
+      if (receipt) this.emit(makeAcpChunkNotification(sessionId, receipt));
     } catch (err) {
-      this.log(`Artifact sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.log(`Orca handoff failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   transportPromise = null;
@@ -1771,7 +2350,7 @@ var FoundryAcpStdioBridge = class {
         this.emit(notif);
       },
       onServerRequest: (req) => this.handleRemoteServerRequest(req),
-      onClose: (code, reason) => this.log(`Upstream WS closed (code=${code}, reason=${reason || "none"}).`),
+      onClose: (code2, reason) => this.log(`Upstream WS closed (code=${code2}, reason=${reason || "none"}).`),
       onLog: (m) => this.log(m)
     });
     await client.connect();
@@ -1809,7 +2388,14 @@ var FoundryAcpStdioBridge = class {
       }
       const client = await this.ensureWsConnected();
       const promptSessionId = msg.method === "session/prompt" && typeof params?.sessionId === "string" ? params.sessionId : void 0;
-      if (promptSessionId) this.beginTurn(promptSessionId);
+      if (promptSessionId) {
+        const context = await this.handoffContext(promptSessionId);
+        if (context) {
+          const prompt = Array.isArray(params?.prompt) ? params.prompt : [];
+          params = { ...params, prompt: [{ type: "text", text: context }, ...prompt] };
+        }
+        this.beginTurn(promptSessionId);
+      }
       this.inflight++;
       let result;
       try {
@@ -1830,12 +2416,12 @@ var FoundryAcpStdioBridge = class {
     } catch (err) {
       const failedSession = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : void 0;
       if (failedSession) this.turns.delete(failedSession);
-      const code = typeof err === "object" && err !== null && "code" in err && typeof err.code === "number" ? err.code : -32e3;
+      const code2 = typeof err === "object" && err !== null && "code" in err && typeof err.code === "number" ? err.code : -32e3;
       this.emit({
         jsonrpc: "2.0",
         id: msg.id,
         error: {
-          code,
+          code: code2,
           message: redactSecret(err instanceof Error ? err.message : String(err))
         }
       });
@@ -1915,6 +2501,7 @@ var FoundryAcpStdioBridge = class {
         ).filter(Boolean).join("\n");
         const abort = new AbortController();
         entry.abort = abort;
+        const context = await this.handoffContext(sessionId, protocol === "responses");
         this.beginTurn(sessionId);
         try {
           await invokeHttpAgent({
@@ -1922,7 +2509,9 @@ var FoundryAcpStdioBridge = class {
             agentName: this.agentName,
             protocol,
             auth: this.auth,
-            prompt: promptText,
+            prompt: context ? `${context}
+
+${promptText}` : promptText,
             foundrySessionId: entry.foundrySessionId,
             signal: abort.signal,
             onChunk: (chunk) => {
@@ -1983,11 +2572,16 @@ async function runCli() {
         "Standalone NDJSON stdio ACP bridge for Microsoft Foundry Hosted Agents.",
         "",
         "Usage:",
-        "  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local] [--artifact-sync on|off]",
+        "  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local] [--artifact-sync on|off] [--orca-handoff off|allowlist] [--handoff-allow <csv>]",
         "  node dist/acp-bridge.mjs [flags] auth login [--force]   Sign in via Azure CLI (skipped if already signed in)",
         "  node dist/acp-bridge.mjs [flags] auth status            Show Entra ID sign-in status (exit 1 if signed out)",
         '  node dist/acp-bridge.mjs [flags] auth logout            Explain how to sign out (use "az logout")',
         "  (`login` is an alias of `auth login`; flags may appear before or after the subcommand.)",
+        "",
+        "Orca handoff (opt-in; remote-only policy is unchanged):",
+        "  --orca-handoff off|allowlist  off (default) | allowlist: tell the remote agent which local Orca bots exist and run",
+        '                                its ```orca-handoff blocks locally via "orca orchestration send|reply" after each turn',
+        '  --handoff-allow <csv>         Exact local bot names it may address (default or "*": any non-self, unpaused local bot)',
         "",
         "Environment variables:",
         "  FOUNDRY_PROJECT_ENDPOINT   Microsoft Foundry project endpoint URL",
@@ -1996,6 +2590,9 @@ async function runCli() {
         "  FOUNDRY_TRANSPORT          auto | acp-ws | http-invocations | http-responses",
         "  FOUNDRY_CAPABILITY_POLICY  remote-only (default) | scoped-local",
         "  FOUNDRY_ARTIFACT_SYNC      on (default) | off; download files the agent links in its answer into the session cwd",
+        "  FOUNDRY_ORCA_HANDOFF       off (default) | allowlist; same as --orca-handoff",
+        "  FOUNDRY_HANDOFF_ALLOW      Comma-separated bot names; same as --handoff-allow",
+        "  ORCA_CLI_COMMAND           Orca CLI used for handoffs (default: orca; orca.exe on Windows; orca-ide on Linux if on PATH)",
         ""
       ].join("\n")
     );
@@ -2023,6 +2620,7 @@ async function runCli() {
   if (!config.defaultAgent) {
     throw new Error("Target Foundry agent name is required (pass --agent <name> or set FOUNDRY_AGENT_NAME).");
   }
+  const handoff = resolveOrcaHandoffConfig(process.env, { mode: args.orcaHandoff, allow: args.handoffAllow });
   const auth = new AzureCliTokenProvider({
     resource: config.tokenResource,
     tenantId: config.tenantId,
@@ -2048,12 +2646,18 @@ async function runCli() {
     if (!status.authenticated || !target) process.exitCode = 1;
     return;
   }
+  if (handoff.mode === "allowlist") {
+    logErr(`Orca handoff enabled for ${handoff.allow ? `bots: ${handoff.allow.join(", ")}` : "any non-self local bot"}.`);
+  } else if (handoff.allow) {
+    logErr("--handoff-allow / FOUNDRY_HANDOFF_ALLOW has no effect without --orca-handoff allowlist.");
+  }
   const bridge = new FoundryAcpStdioBridge({
     config,
     agentName: config.defaultAgent,
     auth,
     foundrySessionId: args.sessionId,
-    artifactSync: args.artifactSync ?? !/^(off|0|false|no)$/i.test(process.env.FOUNDRY_ARTIFACT_SYNC ?? "")
+    artifactSync: args.artifactSync ?? !/^(off|0|false|no)$/i.test(process.env.FOUNDRY_ARTIFACT_SYNC ?? ""),
+    orcaHandoff: handoff
   });
   const rl = readline.createInterface({
     input: process.stdin,

@@ -1,18 +1,23 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import * as readline from 'node:readline'
 import { type AuthStatus, AzureCliTokenProvider, redactSecret } from '../core/auth.ts'
 import {
   type CapabilityPolicyMode,
   DEFAULT_TOKEN_RESOURCE,
   type FoundryConfig,
+  type OrcaHandoffMode,
   type TransportPreference,
+  parseHandoffAllow,
   resolveConfigFromEnv,
+  resolveOrcaHandoffConfig,
   validateAgentName,
   validateTenantId
 } from '../core/config.ts'
 import { discoverAgents, type ResolvedTransport, selectTransport } from '../core/discovery.ts'
 import { extractWorkspaceHints, syncReferencedArtifacts } from '../core/artifacts.ts'
+import { type OrcaExec, OrcaHandoffController, parseHandoffBlocks } from '../core/handoff.ts'
 import { invokeHttpAgent, makeAcpChunkNotification } from '../core/http-acp.ts'
 import {
   FoundryWsAcpClient,
@@ -27,7 +32,7 @@ import {
 } from '../core/ws-acp.ts'
 import { evaluateServerRequest, sanitizeInitializeParams } from './policy.ts'
 
-const BRIDGE_VERSION = '0.1.3'
+const BRIDGE_VERSION = '0.2.0'
 
 export interface BridgeCliArgs {
   mode: 'serve' | 'version' | 'help' | 'check' | 'auth-login' | 'auth-status' | 'auth-logout'
@@ -39,6 +44,8 @@ export interface BridgeCliArgs {
   policy?: CapabilityPolicyMode
   sessionId?: string
   artifactSync?: boolean
+  orcaHandoff?: OrcaHandoffMode
+  handoffAllow?: string
 }
 
 export function parseBridgeArgs(argv: string[]): BridgeCliArgs {
@@ -95,6 +102,14 @@ export function parseBridgeArgs(argv: string[]): BridgeCliArgs {
       const v = value(arg, i++)
       if (v !== 'on' && v !== 'off') throw new Error(`Invalid --artifact-sync "${v}" (expected on|off).`)
       result.artifactSync = v === 'on'
+    } else if (arg === '--orca-handoff') {
+      const v = value(arg, i++)
+      if (v !== 'off' && v !== 'allowlist') throw new Error(`Invalid --orca-handoff "${v}" (expected off|allowlist).`)
+      result.orcaHandoff = v
+    } else if (arg === '--handoff-allow') {
+      const v = value(arg, i++)
+      parseHandoffAllow(v)
+      result.handoffAllow = v
     } else if (arg === '--profile') {
       value(arg, i++) // ACP host probe flag, e.g. `--profile acp`; accepted and ignored.
     } else if (arg === '--acp' || arg === 'acp') {
@@ -224,6 +239,7 @@ export class FoundryAcpStdioBridge {
   private closing = false
   private readonly artifactSync: boolean
   private readonly fetchImpl: typeof fetch | undefined
+  private readonly handoff: OrcaHandoffController | null
   private sessionCwds = new Map<string, string>()
   private turns = new Map<string, { text: string; hints: Set<string> }>()
 
@@ -237,6 +253,8 @@ export class FoundryAcpStdioBridge {
     /** Materialize files the remote agent links in its answer under the session cwd (default true). */
     artifactSync?: boolean
     fetchImpl?: typeof fetch
+    /** Opt-in allowlisted handoff to local Orca bots (default off). Does not change the capability policy. */
+    orcaHandoff?: { mode: OrcaHandoffMode; allow?: readonly string[]; exec?: OrcaExec; command?: string }
   }) {
     this.config = options.config
     this.agentName = validateAgentName(options.agentName)
@@ -252,10 +270,19 @@ export class FoundryAcpStdioBridge {
     this.log = options.log ?? logErr
     this.artifactSync = options.artifactSync ?? true
     this.fetchImpl = options.fetchImpl
+    const handoff = options.orcaHandoff
+    this.handoff =
+      handoff?.mode === 'allowlist'
+        ? new OrcaHandoffController({ allow: handoff.allow, exec: handoff.exec, command: handoff.command, log: this.log })
+        : null
+  }
+
+  private get collectsTurns(): boolean {
+    return this.artifactSync || this.handoff !== null
   }
 
   private observeUpdate(notif: JsonRpcNotification): void {
-    if (!this.artifactSync || notif.method !== 'session/update') return
+    if (!this.collectsTurns || notif.method !== 'session/update') return
     const sessionId = typeof notif.params?.sessionId === 'string' ? notif.params.sessionId : undefined
     const update = notif.params?.update as Record<string, unknown> | undefined
     if (!sessionId || !update) return
@@ -278,29 +305,62 @@ export class FoundryAcpStdioBridge {
   }
 
   private beginTurn(sessionId: string): void {
-    if (this.artifactSync) this.turns.set(sessionId, { text: '', hints: new Set() })
+    if (this.collectsTurns) this.turns.set(sessionId, { text: '', hints: new Set() })
   }
 
-  /** Fetches files the agent linked in this turn's answer into the session cwd; never fails the turn. */
+  /** Context about local Orca bots for the outbound prompt (once per session; every turn for stateless upstreams). */
+  private async handoffContext(sessionId: string, everyTurn = false): Promise<string | null> {
+    if (!this.handoff) return null
+    try {
+      return await this.handoff.promptContext(sessionId, everyTurn)
+    } catch (err) {
+      this.log(`Orca handoff context skipped: ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
+  }
+
+  /**
+   * Ends a turn without ever failing it: fetches files the agent linked (and handoff `bodyFile`s) into the session
+   * cwd, then runs any `orca-handoff` blocks and streams the receipt to the client.
+   */
   private async finishTurn(sessionId: string, foundrySessionId: string): Promise<void> {
     const turn = this.turns.get(sessionId)
     this.turns.delete(sessionId)
+    if (!turn?.text) return
     const cwd = this.sessionCwds.get(sessionId)
-    if (!turn || !cwd || !turn.text) return
+    const blocks = this.handoff ? parseHandoffBlocks(turn.text) : []
+    const syncedFiles = new Set<string>()
+    if (this.artifactSync && cwd) {
+      try {
+        const result = await syncReferencedArtifacts({
+          config: this.config,
+          agentName: this.agentName,
+          auth: this.auth,
+          foundrySessionId,
+          cwd,
+          text: turn.text,
+          hintText: [...turn.hints].map((h) => `/workspaces/${h}/`).join(' '),
+          extraRefs: blocks.flatMap((b) => (b.request?.bodyFile ? [b.request.bodyFile] : [])),
+          fetchImpl: this.fetchImpl,
+          log: this.log
+        })
+        for (const file of result.synced) {
+          try {
+            syncedFiles.add(fs.realpathSync(file.localPath))
+          } catch {
+            // removed since it was written; a bodyFile pointing at it is refused
+          }
+        }
+      } catch (err) {
+        this.log(`Artifact sync failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    if (!this.handoff || blocks.length === 0) return
     try {
-      await syncReferencedArtifacts({
-        config: this.config,
-        agentName: this.agentName,
-        auth: this.auth,
-        foundrySessionId,
-        cwd,
-        text: turn.text,
-        hintText: [...turn.hints].map((h) => `/workspaces/${h}/`).join(' '),
-        fetchImpl: this.fetchImpl,
-        log: this.log
-      })
+      const receipt = await this.handoff.handleTurn({ sessionId, cwd, blocks, syncedFiles })
+      if (receipt) this.emit(makeAcpChunkNotification(sessionId, receipt))
     } catch (err) {
-      this.log(`Artifact sync failed: ${err instanceof Error ? err.message : String(err)}`)
+      this.log(`Orca handoff failed: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -466,7 +526,14 @@ export class FoundryAcpStdioBridge {
       const client = await this.ensureWsConnected()
       const promptSessionId =
         msg.method === 'session/prompt' && typeof params?.sessionId === 'string' ? params.sessionId : undefined
-      if (promptSessionId) this.beginTurn(promptSessionId)
+      if (promptSessionId) {
+        const context = await this.handoffContext(promptSessionId)
+        if (context) {
+          const prompt = Array.isArray(params?.prompt) ? (params.prompt as unknown[]) : []
+          params = { ...params, prompt: [{ type: 'text', text: context }, ...prompt] }
+        }
+        this.beginTurn(promptSessionId)
+      }
       this.inflight++
       let result: unknown
       try {
@@ -595,6 +662,8 @@ export class FoundryAcpStdioBridge {
 
         const abort = new AbortController()
         entry.abort = abort
+        // http-responses keeps no conversation state, so its context must ride along on every turn.
+        const context = await this.handoffContext(sessionId, protocol === 'responses')
         this.beginTurn(sessionId)
 
         try {
@@ -603,7 +672,7 @@ export class FoundryAcpStdioBridge {
             agentName: this.agentName,
             protocol,
             auth: this.auth,
-            prompt: promptText,
+            prompt: context ? `${context}\n\n${promptText}` : promptText,
             foundrySessionId: entry.foundrySessionId,
             signal: abort.signal,
             onChunk: (chunk) => {
@@ -668,11 +737,16 @@ async function runCli(): Promise<void> {
         'Standalone NDJSON stdio ACP bridge for Microsoft Foundry Hosted Agents.',
         '',
         'Usage:',
-        '  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local] [--artifact-sync on|off]',
+        '  node dist/acp-bridge.mjs --endpoint <url> --agent <name> [--tenant <id>] [--transport auto|acp-ws|http-invocations|http-responses] [--policy remote-only|scoped-local] [--artifact-sync on|off] [--orca-handoff off|allowlist] [--handoff-allow <csv>]',
         '  node dist/acp-bridge.mjs [flags] auth login [--force]   Sign in via Azure CLI (skipped if already signed in)',
         '  node dist/acp-bridge.mjs [flags] auth status            Show Entra ID sign-in status (exit 1 if signed out)',
         '  node dist/acp-bridge.mjs [flags] auth logout            Explain how to sign out (use "az logout")',
         '  (`login` is an alias of `auth login`; flags may appear before or after the subcommand.)',
+        '',
+        'Orca handoff (opt-in; remote-only policy is unchanged):',
+        '  --orca-handoff off|allowlist  off (default) | allowlist: tell the remote agent which local Orca bots exist and run',
+        '                                its ```orca-handoff blocks locally via "orca orchestration send|reply" after each turn',
+        '  --handoff-allow <csv>         Exact local bot names it may address (default or "*": any non-self, unpaused local bot)',
         '',
         'Environment variables:',
         '  FOUNDRY_PROJECT_ENDPOINT   Microsoft Foundry project endpoint URL',
@@ -681,6 +755,9 @@ async function runCli(): Promise<void> {
         '  FOUNDRY_TRANSPORT          auto | acp-ws | http-invocations | http-responses',
         '  FOUNDRY_CAPABILITY_POLICY  remote-only (default) | scoped-local',
         '  FOUNDRY_ARTIFACT_SYNC      on (default) | off; download files the agent links in its answer into the session cwd',
+        '  FOUNDRY_ORCA_HANDOFF       off (default) | allowlist; same as --orca-handoff',
+        '  FOUNDRY_HANDOFF_ALLOW      Comma-separated bot names; same as --handoff-allow',
+        '  ORCA_CLI_COMMAND           Orca CLI used for handoffs (default: orca; orca.exe on Windows; orca-ide on Linux if on PATH)',
         ''
       ].join('\n')
     )
@@ -712,6 +789,8 @@ async function runCli(): Promise<void> {
     throw new Error('Target Foundry agent name is required (pass --agent <name> or set FOUNDRY_AGENT_NAME).')
   }
 
+  const handoff = resolveOrcaHandoffConfig(process.env, { mode: args.orcaHandoff, allow: args.handoffAllow })
+
   const auth = new AzureCliTokenProvider({
     resource: config.tokenResource,
     tenantId: config.tenantId,
@@ -738,12 +817,19 @@ async function runCli(): Promise<void> {
     return
   }
 
+  if (handoff.mode === 'allowlist') {
+    logErr(`Orca handoff enabled for ${handoff.allow ? `bots: ${handoff.allow.join(', ')}` : 'any non-self local bot'}.`)
+  } else if (handoff.allow) {
+    logErr('--handoff-allow / FOUNDRY_HANDOFF_ALLOW has no effect without --orca-handoff allowlist.')
+  }
+
   const bridge = new FoundryAcpStdioBridge({
     config,
     agentName: config.defaultAgent,
     auth,
     foundrySessionId: args.sessionId,
-    artifactSync: args.artifactSync ?? !/^(off|0|false|no)$/i.test(process.env.FOUNDRY_ARTIFACT_SYNC ?? '')
+    artifactSync: args.artifactSync ?? !/^(off|0|false|no)$/i.test(process.env.FOUNDRY_ARTIFACT_SYNC ?? ''),
+    orcaHandoff: handoff
   })
 
   const rl = readline.createInterface({

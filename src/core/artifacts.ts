@@ -148,6 +148,8 @@ export interface ArtifactSyncOptions {
   text: string
   /** Extra text (tool calls/results) searched only for remote workspace directory hints. */
   hintText?: string
+  /** Additional relative file references to sync (checked first), e.g. handoff `bodyFile` paths. */
+  extraRefs?: readonly string[]
   signal?: AbortSignal
   fetchImpl?: typeof fetch
   log?: (message: string) => void
@@ -243,7 +245,7 @@ function writeAtomic(target: string, data: Buffer): void {
  */
 export async function syncReferencedArtifacts(opts: ArtifactSyncOptions): Promise<ArtifactSyncResult> {
   const result: ArtifactSyncResult = { synced: [], skipped: [] }
-  const refs = extractArtifactRefs(opts.text)
+  const refs = [...new Set([...(opts.extraRefs ?? []), ...extractArtifactRefs(opts.text)])]
   if (refs.length === 0) return result
 
   const hintDirs = extractWorkspaceHints(`${opts.text}\n${opts.hintText ?? ''}`)
